@@ -9,6 +9,10 @@ from typing import Any, Literal, get_args
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from vllm.config.utils import CompileFactors, config
+from vllm.config.kv_load_adaptive import (
+    KVAdaptivePolicyConfig,
+    validate_adaptive_window_config,
+)
 
 KVProducer = Literal["kv_producer", "kv_both"]
 KVConsumer = Literal["kv_consumer", "kv_both"]
@@ -24,9 +28,12 @@ class KVLoadPolicyConfig(BaseModel):
     typo such as ``tao1`` fails at argument-parsing time (fail-closed).
     """
 
-    mode: Literal["static_threshold_window"] = "static_threshold_window"
+    mode: Literal[
+        "static_threshold_window", "adaptive_threshold_window"
+    ] = "static_threshold_window"
     tau1: int = 1024
     tau2: int | None = None
+    adaptive: KVAdaptivePolicyConfig | None = None
 
     model_config = ConfigDict(extra="forbid")
 
@@ -36,6 +43,7 @@ class KVLoadPolicyConfig(BaseModel):
             raise ValueError("tau1 must be >= 1")
         if self.tau2 is not None and self.tau2 <= self.tau1:
             raise ValueError("tau2 must be > tau1")
+        validate_adaptive_window_config(self)
         return self
 
 

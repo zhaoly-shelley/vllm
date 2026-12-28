@@ -48,6 +48,12 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_load_adaptive import (
+    build_adaptive_policy,
+    discard_adaptive_observation,
+    observe_adaptive_first_token,
+    record_adaptive_decision,
+)
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -212,6 +218,13 @@ class Scheduler(SchedulerInterface):
             self.kv_load_policy = (
                 StaticThresholdWindowPolicy(policy_cfg) if policy_cfg else None
             )
+            self.kv_load_observer = (
+                build_adaptive_policy(policy_cfg, max_model_len=self.max_model_len)
+                if policy_cfg
+                else None
+            )
+            if self.kv_load_observer is not None:
+                self.kv_load_policy = self.kv_load_observer
             if self.kv_load_policy is not None:
                 logger.debug("kv_load_policy: %s", self.kv_load_policy.describe())
             kv_load_failure_policy = kv_transfer_config.kv_load_failure_policy
@@ -1324,6 +1337,24 @@ class Scheduler(SchedulerInterface):
                                 request, block_aligned_local
                             )
                         )
+                        # v3/v3.1: record the policy decision before PR #69843
+                        # turns ext_tokens to zero. Local prefix hits must be
+                        # zero for a valid passive sample (config gate).
+                        if (
+                            self.kv_load_observer is not None
+                            and ext_tokens
+                            and not request.skip_reading_external_kv
+                        ):
+                            should_load = self.kv_load_observer.should_load(
+                                matched_tokens=ext_tokens
+                            )
+                            record_adaptive_decision(
+                                self.kv_load_observer,
+                                request=request,
+                                matched_tokens=ext_tokens,
+                                local_hit_tokens=num_new_local_computed_tokens,
+                                should_load=should_load,
+                            )
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
                         elif (
@@ -2813,6 +2844,9 @@ class Scheduler(SchedulerInterface):
                     assert request.num_stale_output_tokens >= 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
+                discard_adaptive_observation(
+                    self.kv_load_observer, request_id=req_id
+                )
                 continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the
@@ -2895,6 +2929,15 @@ class Scheduler(SchedulerInterface):
 
             # Check for stop and update request status.
             if new_token_ids:
+                # v3/v3.1: complete the pending decision observation at the
+                # first sampled token (server-side TTFT = now - arrival_time).
+                if not output_is_stale:
+                    observe_adaptive_first_token(
+                        self.kv_load_observer,
+                        request=request,
+                        num_new_tokens=len(new_token_ids),
+                        observed_at_s=time.time(),
+                    )
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -3684,6 +3727,9 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        discard_adaptive_observation(
+            self.kv_load_observer, request_id=request.request_id
+        )
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
