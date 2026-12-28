@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Scheduler hook integration tests for the adaptive KV-load policy.
+
+Uses the real Scheduler plus the existing MockKVConnector test helper: no model
+execution and no GPU.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
+from vllm.config.kv_load_adaptive import KVAdaptivePolicyConfig
+from vllm.config.kv_transfer import KVLoadPolicyConfig
+from vllm.v1.core.kv_load_adaptive import AdaptiveThresholdWindowPolicy
+from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
+
+
+def adaptive_policy(**overrides):
+    values = dict(
+        min_tau2=256,
+        max_tau2=None,
+        alignment_tokens=1,
+        min_samples_per_arm=5,
+        max_consecutive_failures=100,
+        min_r2=0.1,
+        hysteresis=0.0,
+        eval_every=1,
+        sample_history=64,
+        rls_forgetting_factor=1.0,
+    )
+    values.update(overrides)
+    return KVLoadPolicyConfig(
+        mode="adaptive_threshold_window",
+        tau1=128,
+        tau2=20000,
+        adaptive=KVAdaptivePolicyConfig(**values),
+    )
+
+
+def make_scheduler(policy, *, matched_tokens=2048, max_model_len=8192):
+    return create_scheduler(
+        max_model_len=max_model_len,
+        max_num_batched_tokens=4096,
+        num_blocks=10000,
+        block_size=16,
+        enable_prefix_caching=False,
+        use_kv_connector=mock_kv(matched_tokens, False),
+        kv_load_policy=policy,
+        skip_tokenizer_init=True,
+    )
+
+
+def make_request(request_id="req", num_tokens=4096):
+    [request] = create_requests(
+        num_requests=1,
+        num_tokens=num_tokens,
+        max_tokens=4,
+        req_ids=[request_id],
+    )
+    return request
+
+
+def update_first_token(scheduler, scheduler_output, request):
+    scheduler.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+
+def record_external_allocs(scheduler):
+    calls = []
+    original = scheduler.connector.update_state_after_alloc
+
+    def wrapper(request, blocks, num_external_tokens):
+        calls.append(num_external_tokens)
+        return original(request, blocks, num_external_tokens)
+
+    scheduler.connector.update_state_after_alloc = wrapper
+    return calls
+
+
+def test_adaptive_init_observer_is_the_policy():
+    scheduler = make_scheduler(adaptive_policy())
+    assert scheduler.kv_load_observer is scheduler.kv_load_policy
+    assert isinstance(scheduler.kv_load_policy, AdaptiveThresholdWindowPolicy)
+
+
+def test_static_init_keeps_observer_none_and_zeroes_recompute_hit():
+    scheduler = make_scheduler(KVLoadPolicyConfig(tau1=128, tau2=20000))
+    assert scheduler.kv_load_observer is None
+    assert isinstance(scheduler.kv_load_policy, StaticThresholdWindowPolicy)
+    calls = record_external_allocs(scheduler)
+    request = make_request()
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert calls and calls[0] == 0
+    assert request.num_computed_tokens > 0
+
+
+def test_skip_request_creates_no_observation_or_rec_sample():
+    scheduler = make_scheduler(adaptive_policy())
+    request = make_request()
+    # non-None prefix_cache_hit_limit makes skip_reading_external_kv True.
+    request.prefix_cache_hit_limit = 4096
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    policy = scheduler.kv_load_policy
+    assert len(policy._pending) == 0
+    assert policy.estimator.n_rec == 0
+    update_first_token(scheduler, output, request)
+    assert policy.estimator.n_rec == 0
+
+
+def test_recompute_records_raw_external_h_before_zeroing():
+    scheduler = make_scheduler(adaptive_policy())
+    calls = record_external_allocs(scheduler)
+    request = make_request()
+    scheduler.add_request(request)
+    scheduler.schedule()
+    policy = scheduler.kv_load_policy
+    assert calls and calls[0] == 0
+    observation = policy._pending[request.request_id]
+    assert observation.decision_h_tokens == 2048
+    assert observation.path == "recompute"
+
+
+def test_first_token_creates_one_sample_then_decode_is_ignored():
+    scheduler = make_scheduler(adaptive_policy())
+    request = make_request()
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    policy = scheduler.kv_load_policy
+    update_first_token(scheduler, output, request)
+    assert policy.estimator.n_rec == 1
+    assert not policy._pending
+    # A later decode step must not produce another observation.
+    decode_output = scheduler.schedule()
+    update_first_token(scheduler, decode_output, request)
+    assert policy.estimator.n_rec == 1
+
+
+def test_abort_discards_pending_observation():
+    scheduler = make_scheduler(adaptive_policy())
+    request = make_request()
+    scheduler.add_request(request)
+    scheduler.schedule()
+    policy = scheduler.kv_load_policy
+    assert request.request_id in policy._pending
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert request.request_id not in policy._pending
+
+
+def test_tau2_update_is_visible_to_next_should_load():
+    scheduler = make_scheduler(adaptive_policy(max_tau2=262144))
+    policy = scheduler.kv_load_policy
+    estimator = policy.estimator
+    request = make_request()
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert policy.tau2 == 20000
+    # Deterministic root so this integration test does not depend on fitting
+    # enough real samples; the scheduler still drives observe/evaluate/sync.
+    estimator._covered = lambda: (1000.0, 300000.0)
+    estimator._quality_and_monotonicity = lambda lo, hi: (True, True)
+    estimator._predicted_regret = lambda tau2: 0.0
+    estimator._roots = lambda lo, hi: [
+        (1000.0, "low_to_high"),
+        (80000.0, "high_to_low"),
+    ]
+    update_first_token(scheduler, output, request)
+    assert policy.tau2 == 80000
+    assert policy.should_load(matched_tokens=70000) is False
+    assert policy.should_load(matched_tokens=80000) is True
+
+
+pytestmark = pytest.mark.cpu_test

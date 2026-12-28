@@ -109,25 +109,62 @@ class EstimatorTest(unittest.TestCase):
             est.add("load", h, 100.0)
         self.assertEqual(len(est.samples["load"]), 8)
 
-    def test_tau2_above_65536_is_not_capped(self):
-        # Qwen3-30B-A3B observed a second crossing well above 64Ki tokens in
-        # drifting/injected regimes; there must be no hard-coded 65536 cap.
-        est = self.make_estimator(hysteresis=0.0, min_samples=5, min_h_span=512)
+    def _synthetic_estimator(self, candidate, **overrides):
+        values = dict(
+            max_tau2=262144,
+            hysteresis=0.0,
+            min_samples=5,
+            min_h_span=512,
+            max_failures=100,
+        )
+        values.update(overrides)
+        est = self.make_estimator(**values)
         est._covered = lambda: (1000.0, 300000.0)
         est._quality_and_monotonicity = lambda lo, hi: (True, True)
         est._predicted_regret = lambda tau2: 0.0
-        est._roots = lambda lo, hi: [(1000.0, "low_to_high"), (80000.0, "high_to_low")]
+        est._roots = lambda lo, hi: [
+            (1000.0, "low_to_high"),
+            (float(candidate), "high_to_low"),
+        ]
+        return est
+
+    def test_tau2_33280_and_80000_are_supported_with_default_bound(self):
+        for candidate in (33280, 80000):
+            with self.subTest(candidate=candidate):
+                est = self._synthetic_estimator(candidate)
+                event = est.evaluate()
+                self.assertTrue(event["updated"])
+                self.assertEqual(est.tau2_eff, candidate)
+                self.assertEqual(event["tau2_root"], float(candidate))
+                self.assertEqual(event["tau2_candidate_aligned"], candidate)
+
+    def test_explicit_tau2_max_rejects_out_of_bounds_candidate(self):
+        est = self._synthetic_estimator(80000, max_tau2=65536)
         event = est.evaluate()
-        self.assertTrue(event["updated"])
-        self.assertEqual(est.tau2_eff, 80000)
-        # An explicit cap is still honoured when configured.
-        capped = self.make_estimator(max_tau2=65536, hysteresis=0.0, min_samples=5, min_h_span=512)
-        capped._covered = lambda: (1000.0, 300000.0)
-        capped._quality_and_monotonicity = lambda lo, hi: (True, True)
-        capped._predicted_regret = lambda tau2: 0.0
-        capped._roots = lambda lo, hi: [(1000.0, "low_to_high"), (80000.0, "high_to_low")]
-        capped.evaluate()
-        self.assertEqual(capped.tau2_eff, 65536)
+        self.assertFalse(event["updated"])
+        self.assertEqual(event["status"], "keep:tau2_out_of_bounds")
+        self.assertEqual(est.tau2_eff, 20000)
+        self.assertEqual(event["tau2_candidate"], None)
+        self.assertEqual(event["tau2_candidate_aligned"], 80000)
+        self.assertEqual(event["tau2_root"], 80000.0)
+        self.assertEqual(event["tau2_min"], 256)
+        self.assertEqual(event["tau2_max"], 65536)
+        self.assertEqual(event["gates"]["tau2_out_of_bounds"], True)
+
+    def test_out_of_bounds_preserves_best_eff_and_current_tau2(self):
+        est = self._synthetic_estimator(19000, max_tau2=65536)
+        first = est.evaluate()
+        self.assertTrue(first["updated"])
+        self.assertEqual(est.tau2_eff, 19000)
+        self.assertEqual(est.best_eff, 19000)
+        est._roots = lambda lo, hi: [
+            (1000.0, "low_to_high"),
+            (80000.0, "high_to_low"),
+        ]
+        second = est.evaluate()
+        self.assertEqual(second["status"], "keep:tau2_out_of_bounds")
+        self.assertEqual(est.tau2_eff, 19000)
+        self.assertEqual(est.best_eff, 19000)
 
     def test_small_step_hysteresis_after_three_same_side_evals(self):
         # v3.1: >=20% deviation updates immediately; same-side >=3 small
@@ -175,6 +212,26 @@ class ConfigTest(unittest.TestCase):
     def test_unknown_nested_field_fails_closed(self):
         with self.assertRaises(ValueError):
             KVAdaptivePolicyConfig(unknown_field=1)
+
+    def test_alignment_and_min_window_config_validation(self):
+        for alignment in (0, -256):
+            with self.subTest(alignment=alignment), self.assertRaises(ValueError):
+                KVAdaptivePolicyConfig(alignment_tokens=alignment)
+        # min_tau2 defaults to tau1 + alignment_tokens and must not be smaller.
+        cfg = policy_config(
+            adaptive=adaptive_config(alignment_tokens=256, min_tau2=None)
+        )
+        validate_adaptive_window_config(cfg)
+        bad_min = policy_config(
+            adaptive=adaptive_config(alignment_tokens=256, min_tau2=383)
+        )
+        with self.assertRaises(ValueError):
+            validate_adaptive_window_config(bad_min)
+        bad_max = policy_config(
+            adaptive=adaptive_config(min_tau2=256, max_tau2=255)
+        )
+        with self.assertRaises(ValueError):
+            validate_adaptive_window_config(bad_max)
 
 
 @unittest.skipIf(AdaptiveThresholdWindowPolicy is None, "requires PR #69843 sources")
@@ -270,6 +327,51 @@ class AdaptiveObservationTest(unittest.TestCase):
             local_hit_tokens=0, should_load=False,
         )
         self.assertEqual(len(self.policy._pending), 0)
+        self.assertEqual(self.policy.estimator.n_rec, 0)
+
+    def test_policy_min_tau2_defaults_to_tau1_plus_alignment(self):
+        cfg = policy_config(
+            adaptive=adaptive_config(alignment_tokens=256, min_tau2=None)
+        )
+        policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=262144)
+        self.assertEqual(policy.estimator.min_tau2, 128 + 256)
+
+    def test_default_upper_bound_is_max_model_len(self):
+        cfg = policy_config(adaptive=adaptive_config(max_tau2=None))
+        policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=65536)
+        est = policy.estimator
+        self.assertEqual(est.max_tau2, 65536)
+        est._covered = lambda: (1000.0, 300000.0)
+        est._quality_and_monotonicity = lambda lo, hi: (True, True)
+        est._predicted_regret = lambda tau2: 0.0
+        est._roots = lambda lo, hi: [
+            (1000.0, "low_to_high"),
+            (80000.0, "high_to_low"),
+        ]
+        event = est.evaluate()
+        policy._sync_tau2(event)
+        self.assertEqual(event["status"], "keep:tau2_out_of_bounds")
+        self.assertEqual(policy.tau2, 20000)
+        # With the true old tau2=20000, H=30000 loads; a bad clamp to 65536
+        # would have made it recompute.
+        self.assertTrue(policy.should_load(matched_tokens=30000))
+
+    def test_tau2_update_changes_next_should_load(self):
+        cfg = policy_config(adaptive=adaptive_config(max_tau2=None))
+        policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=262144)
+        est = policy.estimator
+        est._covered = lambda: (1000.0, 300000.0)
+        est._quality_and_monotonicity = lambda lo, hi: (True, True)
+        est._predicted_regret = lambda tau2: 0.0
+        est._roots = lambda lo, hi: [
+            (1000.0, "low_to_high"),
+            (80000.0, "high_to_low"),
+        ]
+        event = est.evaluate()
+        policy._sync_tau2(event)
+        self.assertEqual(policy.tau2, 80000)
+        self.assertFalse(policy.should_load(matched_tokens=70000))
+        self.assertTrue(policy.should_load(matched_tokens=80000))
 
 
 if __name__ == "__main__":

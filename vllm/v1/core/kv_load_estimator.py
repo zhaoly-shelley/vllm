@@ -124,8 +124,8 @@ class OnlineTauEstimator:
         static_tau1: int,
         static_tau2: int,
         *,
-        min_tau2: int,
-        max_tau2: int | None,
+        min_tau2: int | None = None,
+        max_tau2: int | None = None,
         lam: float = DEFAULT_LAMBDA,
         hysteresis: float = DEFAULT_HYSTERESIS,
         min_samples: int = DEFAULT_MIN_SAMPLES,
@@ -139,16 +139,22 @@ class OnlineTauEstimator:
     ) -> None:
         if static_tau1 < 0 or static_tau2 <= static_tau1:
             raise ValueError("require 0 <= tau1 < tau2")
-        if min_tau2 <= static_tau1:
-            raise ValueError("min_tau2 must be greater than tau1")
-        if max_tau2 is not None and max_tau2 < min_tau2:
+        if alignment_tokens < 1:
+            raise ValueError("alignment_tokens must be >= 1")
+        if min_tau2 is None:
+            min_tau2 = static_tau1 + alignment_tokens
+        if min_tau2 < static_tau1 + alignment_tokens:
+            raise ValueError("min_tau2 must be >= tau1 + alignment_tokens")
+        if max_tau2 is None:
+            raise ValueError("max_tau2 must be finite for online adaptation")
+        if max_tau2 < min_tau2:
             raise ValueError("max_tau2 must be >= min_tau2")
         if min_samples < 4 or min_h_span < 1 or eval_every < 1:
             raise ValueError("invalid sampling/evaluation configuration")
         if max_failures < 1 or sample_history < min_samples:
             raise ValueError("invalid failure/sample-history configuration")
-        if evaluation_history < 1 or alignment_tokens < 1:
-            raise ValueError("invalid history/alignment configuration")
+        if evaluation_history < 1:
+            raise ValueError("invalid history configuration")
         if not 0.0 <= hysteresis < 1.0 or not 0.0 <= min_r2 <= 1.0:
             raise ValueError("invalid hysteresis/min_r2 configuration")
 
@@ -270,12 +276,11 @@ class OnlineTauEstimator:
         return quality, monotone
 
     def _align_tau2(self, candidate: float) -> int:
-        value = int(round(candidate / self.alignment_tokens)) * self.alignment_tokens
-        value = max(self.min_tau2, value)
-        if self.max_tau2 is not None:
-            value = min(self.max_tau2, value)
-        # Keep should_load() total and the window non-empty even after clamping.
-        return max(self.static_tau1 + 1, value)
+        """Align a candidate to the threshold grid without clamping it."""
+        return int(round(candidate / self.alignment_tokens)) * self.alignment_tokens
+
+    def _tau2_in_bounds(self, tau2: int) -> bool:
+        return tau2 >= self.min_tau2 and tau2 <= self.max_tau2
 
     def _predicted_regret(self, tau2: float) -> float | None:
         domain = self._covered()
@@ -295,6 +300,8 @@ class OnlineTauEstimator:
         status = "keep"
         updated = False
         valid_fit = False
+        raw_tau2_root: float | None = None
+        aligned_tau2: int | None = None
         domain = self._covered()
         if domain is None:
             gates.update(
@@ -325,44 +332,57 @@ class OnlineTauEstimator:
                 fit_quality=quality,
                 n_load_window=len(self.samples["load"]),
                 n_recompute_window=len(self.samples["recompute"]),
+                tau2_min=self.min_tau2,
+                tau2_max=self.max_tau2,
             )
             if roots is None or not monotone or not quality:
                 status = "keep:gates"
             else:
-                valid_fit = True
-                candidate = self._align_tau2(roots[-1][0])
+                raw_tau2_root = float(roots[-1][0])
+                aligned_tau2 = self._align_tau2(raw_tau2_root)
+                in_bounds = self._tau2_in_bounds(aligned_tau2)
                 gates.update(
-                    tau2_candidate=candidate,
-                    clamped=not math.isclose(candidate, roots[-1][0], abs_tol=0.5),
+                    tau2_root=raw_tau2_root,
+                    tau2_candidate_aligned=aligned_tau2,
+                    tau2_out_of_bounds=not in_bounds,
                 )
-                self.current_candidate = float(candidate)
-                deviation = abs(candidate - self.tau2_eff) / max(self.tau2_eff, 1)
-                if deviation >= self.hysteresis:
-                    if candidate != self.tau2_eff:
-                        self.tau2_eff = candidate
-                        updated = True
-                        status = "update"
-                    self.same_side_count = 0
-                    self.last_side = 0
+                if not in_bounds:
+                    # Reject out-of-range candidates instead of silently
+                    # clamping them into a threshold that was never observed.
+                    self.current_candidate = None
+                    status = "keep:tau2_out_of_bounds"
                 else:
-                    side = 1 if candidate > self.tau2_eff else -1
-                    if side == self.last_side:
-                        self.same_side_count += 1
-                    else:
-                        self.last_side = side
-                        self.same_side_count = 1
-                    if self.same_side_count >= 3:
-                        new_value = self._align_tau2(
-                            self.tau2_eff + 0.5 * (candidate - self.tau2_eff)
-                        )
-                        if new_value != self.tau2_eff:
-                            self.tau2_eff = new_value
+                    valid_fit = True
+                    candidate = aligned_tau2
+                    self.current_candidate = float(candidate)
+                    gates.update(tau2_candidate=candidate)
+                    deviation = abs(candidate - self.tau2_eff) / max(self.tau2_eff, 1)
+                    if deviation >= self.hysteresis:
+                        if candidate != self.tau2_eff:
+                            self.tau2_eff = candidate
                             updated = True
-                            status = "update:small_step"
+                            status = "update"
+                        self.same_side_count = 0
+                        self.last_side = 0
+                    else:
+                        side = 1 if candidate > self.tau2_eff else -1
+                        if side == self.last_side:
+                            self.same_side_count += 1
+                        else:
+                            self.last_side = side
+                            self.same_side_count = 1
+                        if self.same_side_count >= 3:
+                            new_value = self._align_tau2(
+                                self.tau2_eff + 0.5 * (candidate - self.tau2_eff)
+                            )
+                            if self._tau2_in_bounds(new_value) and new_value != self.tau2_eff:
+                                self.tau2_eff = new_value
+                                updated = True
+                                status = "update:small_step"
+                            else:
+                                status = "keep:hysteresis"
                         else:
                             status = "keep:hysteresis"
-                    else:
-                        status = "keep:hysteresis"
 
         if valid_fit:
             # Re-score both choices under the current fit. Comparing a new
@@ -401,6 +421,10 @@ class OnlineTauEstimator:
             "n_load": self.n_load,
             "n_recompute": self.n_rec,
             "tau2_candidate": self.current_candidate,
+            "tau2_root": raw_tau2_root,
+            "tau2_candidate_aligned": aligned_tau2,
+            "tau2_min": self.min_tau2,
+            "tau2_max": self.max_tau2,
             "tau1_candidate": self.tau1_candidate,
             "tau2_effective": self.tau2_eff,
             "tau1_effective": self.static_tau1,

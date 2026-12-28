@@ -23,17 +23,30 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
         if self.tau2 is None:
             raise ValueError("adaptive mode requires a finite static tau2")
         adaptive = cfg.adaptive
+        align = adaptive.alignment_tokens
+        if align < 1:
+            raise ValueError("adaptive.alignment_tokens must be >= 1")
         min_tau2 = adaptive.min_tau2
         if min_tau2 is None:
-            min_tau2 = self.tau1 + 1
+            min_tau2 = self.tau1 + align
+        if min_tau2 < self.tau1 + align:
+            raise ValueError("adaptive.min_tau2 must be >= tau1 + alignment_tokens")
+        # Default upper bound is the model's context length. An explicit
+        # adaptive.max_tau2 is the user's chosen limit (not clipped/replaced).
         max_tau2 = adaptive.max_tau2
-        if max_tau2 is not None and max_model_len is not None:
-            max_tau2 = min(max_tau2, max_model_len)
+        if max_tau2 is None:
+            max_tau2 = max_model_len
+        if max_tau2 is None:
+            raise ValueError(
+                "adaptive mode requires adaptive.max_tau2 or max_model_len"
+            )
+        if max_tau2 < min_tau2:
+            raise ValueError("adaptive.max_tau2 must be >= min_tau2")
         self.estimator = OnlineTauEstimator(
             self.tau1,
             self.tau2,
             min_tau2=min_tau2,
-            max_tau2=max_tau2 if max_tau2 is not None else max_model_len,
+            max_tau2=max_tau2,
             lam=adaptive.rls_forgetting_factor,
             hysteresis=adaptive.hysteresis,
             min_samples=adaptive.min_samples_per_arm,
