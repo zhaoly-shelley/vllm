@@ -24,6 +24,7 @@ DEFAULT_MIN_H_SPAN = 512
 DEFAULT_MAX_FAILURES = 8
 DEFAULT_MIN_R2 = 0.30
 DEFAULT_EVAL_EVERY = 50
+DEFAULT_EVALUATION_HISTORY = 128
 EVAL_GRID_STEPS = 64
 SCALE = 1000.0
 
@@ -134,7 +135,7 @@ class OnlineTauEstimator:
         eval_every: int = DEFAULT_EVAL_EVERY,
         alignment_tokens: int = 1,
         sample_history: int = 4096,
-        evaluation_history: int = 128,
+        evaluation_history: int = DEFAULT_EVALUATION_HISTORY,
     ) -> None:
         if static_tau1 < 0 or static_tau2 <= static_tau1:
             raise ValueError("require 0 <= tau1 < tau2")

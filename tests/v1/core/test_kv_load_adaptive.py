@@ -29,7 +29,7 @@ except ModuleNotFoundError:
 def adaptive_config(**overrides):
     values = dict(
         min_tau2=256,
-        max_tau2=65536,
+        max_tau2=262144,
         min_samples_per_arm=5,
         max_consecutive_failures=100,
         min_r2=0.1,
@@ -59,7 +59,7 @@ class EstimatorTest(unittest.TestCase):
             static_tau1=128,
             static_tau2=20000,
             min_tau2=256,
-            max_tau2=65536,
+            max_tau2=262144,
             min_samples=5,
             min_h_span=512,
             min_r2=0.1,
@@ -108,6 +108,26 @@ class EstimatorTest(unittest.TestCase):
         for h in range(1000, 20000, 1000):
             est.add("load", h, 100.0)
         self.assertEqual(len(est.samples["load"]), 8)
+
+    def test_tau2_above_65536_is_not_capped(self):
+        # Qwen3-30B-A3B observed a second crossing well above 64Ki tokens in
+        # drifting/injected regimes; there must be no hard-coded 65536 cap.
+        est = self.make_estimator(hysteresis=0.0, min_samples=5, min_h_span=512)
+        est._covered = lambda: (1000.0, 300000.0)
+        est._quality_and_monotonicity = lambda lo, hi: (True, True)
+        est._predicted_regret = lambda tau2: 0.0
+        est._roots = lambda lo, hi: [(1000.0, "low_to_high"), (80000.0, "high_to_low")]
+        event = est.evaluate()
+        self.assertTrue(event["updated"])
+        self.assertEqual(est.tau2_eff, 80000)
+        # An explicit cap is still honoured when configured.
+        capped = self.make_estimator(max_tau2=65536, hysteresis=0.0, min_samples=5, min_h_span=512)
+        capped._covered = lambda: (1000.0, 300000.0)
+        capped._quality_and_monotonicity = lambda lo, hi: (True, True)
+        capped._predicted_regret = lambda tau2: 0.0
+        capped._roots = lambda lo, hi: [(1000.0, "low_to_high"), (80000.0, "high_to_low")]
+        capped.evaluate()
+        self.assertEqual(capped.tau2_eff, 65536)
 
     def test_small_step_hysteresis_after_three_same_side_evals(self):
         # v3.1: >=20% deviation updates immediately; same-side >=3 small
@@ -160,7 +180,7 @@ class ConfigTest(unittest.TestCase):
 @unittest.skipIf(AdaptiveThresholdWindowPolicy is None, "requires PR #69843 sources")
 class AdaptiveObservationTest(unittest.TestCase):
     def setUp(self):
-        self.policy = AdaptiveThresholdWindowPolicy(policy_config(), max_model_len=65536)
+        self.policy = AdaptiveThresholdWindowPolicy(policy_config(), max_model_len=262144)
 
     @staticmethod
     def request():
