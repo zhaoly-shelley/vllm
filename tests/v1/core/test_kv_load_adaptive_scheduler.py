@@ -7,6 +7,8 @@ execution and no GPU.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
@@ -16,6 +18,10 @@ from vllm.v1.core.kv_load_adaptive import AdaptiveThresholdWindowPolicy
 from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
+
+# The scheduler only needs a model config, not weights. Point this at a local
+# config when the test host has no HF cache.
+MODEL = os.environ.get("VLLM_ADAPTIVE_TEST_MODEL", "facebook/opt-125m")
 
 
 def adaptive_policy(**overrides):
@@ -42,6 +48,7 @@ def adaptive_policy(**overrides):
 
 def make_scheduler(policy, *, matched_tokens=2048, max_model_len=8192):
     return create_scheduler(
+        model=MODEL,
         max_model_len=max_model_len,
         max_num_batched_tokens=4096,
         num_blocks=10000,
