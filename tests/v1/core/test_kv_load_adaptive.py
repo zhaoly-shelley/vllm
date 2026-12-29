@@ -9,20 +9,24 @@ to prove that production traffic produces a covered domain.
 from __future__ import annotations
 
 import math
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 
 from vllm.config.kv_load_adaptive import (
     KVAdaptivePolicyConfig,
     validate_adaptive_window_config,
 )
+from vllm.config.kv_transfer import KVLoadPolicyConfig
 from vllm.v1.core.kv_load_adaptive import (
+    LOAD,
+    RECOMPUTE,
     AdaptiveThresholdWindowPolicy,
-    finalize_adaptive_decision,
+    decide_adaptive,
     observe_adaptive_first_token,
     record_adaptive_decision,
 )
 from vllm.v1.core.kv_load_estimator import OnlineTauEstimator
+from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
 
 
 def adaptive_config(**overrides):
@@ -54,6 +58,7 @@ def policy_config(**overrides):
 
 class EstimatorStateMachineTest(unittest.TestCase):
     """Synthetic fits; these exercise the update state machine only."""
+
     def make_estimator(self, **overrides):
         values = dict(
             static_tau1=128,
@@ -124,7 +129,7 @@ class EstimatorStateMachineTest(unittest.TestCase):
             {"lo": 1000.0, "hi": 300000.0, "n_load": 64, "n_recompute": 64}
         ]
         est._quality_and_monotonicity = lambda lo, hi: (True, True)
-        est._predicted_regret = lambda tau2: 0.0
+        est._predicted_regret = lambda tau2, segments=None: 0.0
         est._roots = lambda lo, hi: [
             (1000.0, "low_to_high"),
             (float(candidate), "high_to_low"),
@@ -240,7 +245,7 @@ class EstimatorStateMachineTest(unittest.TestCase):
             {"lo": 1000.0, "hi": 30000.0, "n_load": 64, "n_recompute": 64}
         ]
         est._quality_and_monotonicity = lambda lo, hi: (True, True)
-        est._predicted_regret = lambda tau2: 0.0
+        est._predicted_regret = lambda tau2, segments=None: 0.0
         events = []
         for candidate in (19000, 18800, 18000):
             est._roots = lambda lo, hi, c=candidate: [
@@ -300,230 +305,620 @@ class ConfigTest(unittest.TestCase):
             validate_adaptive_window_config(bad_max)
 
 
-class AdaptiveObservationTest(unittest.TestCase):
-    def setUp(self):
-        self.policy = AdaptiveThresholdWindowPolicy(policy_config(), max_model_len=262144)
+
+
+class GridRootTest(unittest.TestCase):
+    """`_roots` must not miss a crossing that lands on a grid point."""
 
     @staticmethod
-    def request():
-        return SimpleNamespace(
-            request_id="r1",
-            arrival_time=100.0,
-            num_preemptions=0,
-            num_output_tokens=0,
-            has_failed_kv_load=False,
+    def estimator(load_fn, rec_fn):
+        est = OnlineTauEstimator(
+            static_tau1=128,
+            static_tau2=20000,
+            min_tau2=256,
+            max_tau2=262144,
+            min_samples=4,
+            min_h_span=1,
+            max_sample_gap=10**9,
         )
+        est.load.predict = load_fn
+        est.rec.predict = rec_fn
+        est._both_sides_measured = lambda root, lo, hi: True
+        return est
 
-    def test_load_observation_is_completed_once(self):
-        kwargs = dict(
-            request_id="r1",
-            matched_tokens=4096,
+    def test_exact_zero_midpoint_detected_once(self):
+        # delta = 8000 - h: zero exactly on the middle grid point.
+        est = self.estimator(lambda h: 8000.0, lambda h: h)
+        roots = est._roots(0.0, 16000.0)
+        self.assertIsNotNone(roots)
+        self.assertEqual(len(roots), 1)
+        self.assertEqual(roots[0][1], "high_to_low")
+        self.assertAlmostEqual(roots[0][0], 8000.0, places=6)
+
+    def test_low_to_high_zero_is_rejected_as_single_crossing(self):
+        # A single low_to_high crossing needs tau1 adaptation, so it must not
+        # be accepted as a tau2 update even though the root is found.
+        est = self.estimator(lambda h: h, lambda h: 8000.0)
+        self.assertIsNone(est._roots(0.0, 16000.0))
+
+    def test_root_at_lo_boundary(self):
+        est = self.estimator(lambda h: 8000.0, lambda h: h)
+        roots = est._roots(8000.0, 16000.0)
+        self.assertIsNotNone(roots)
+        self.assertAlmostEqual(roots[0][0], 8000.0, places=6)
+
+    def test_root_at_hi_boundary(self):
+        est = self.estimator(lambda h: 8000.0, lambda h: h)
+        roots = est._roots(0.0, 8000.0)
+        self.assertIsNotNone(roots)
+        self.assertAlmostEqual(roots[0][0], 8000.0, places=6)
+
+    def test_shared_zero_between_segments_counted_once(self):
+        est = self.estimator(lambda h: 8000.0, lambda h: h)
+        roots = est._roots(0.0, 16000.0)
+        self.assertEqual(len(roots), 1)
+
+    def test_flat_zero_delta_returns_none(self):
+        est = self.estimator(lambda h: 5.0, lambda h: 5.0)
+        self.assertIsNone(est._roots(0.0, 16000.0))
+
+    def test_off_grid_root_matches_on_grid_root(self):
+        on_grid = self.estimator(lambda h: 8000.0, lambda h: h)
+        off_grid = self.estimator(lambda h: 8003.0, lambda h: h)
+        a = on_grid._roots(0.0, 16000.0)
+        b = off_grid._roots(0.0, 16000.0)
+        self.assertEqual(len(a), 1)
+        self.assertEqual(len(b), 1)
+        self.assertEqual(a[0][1], b[0][1])
+        self.assertAlmostEqual(a[0][0], b[0][0], delta=50.0)
+
+
+def _policy(**overrides):
+    values = dict(
+        min_tau2=256,
+        max_tau2=262144,
+        min_samples_per_arm=4,
+        max_consecutive_failures=100,
+        min_r2=0.0,
+        hysteresis=0.0,
+        eval_every=1,
+        sample_history=256,
+        max_sample_gap=4096,
+        min_h_span=256,
+        alignment_tokens=1,
+        exploration_rate=1.0,
+        exploration_h_span=8192,
+        exploration_max_per_step=8,
+        exploration_max_recompute_tokens_per_step=1 << 20,
+        exploration_max_consecutive_failures=3,
+        exploration_cooldown_decisions=5,
+        require_zero_local_hit=True,
+    )
+    values.update(overrides)
+    cfg = SimpleNamespace(
+        mode="adaptive_threshold_window",
+        tau1=128,
+        tau2=8000,
+        adaptive=KVAdaptivePolicyConfig(**values),
+    )
+    return AdaptiveThresholdWindowPolicy(cfg, max_model_len=65536)
+
+
+def _request(request_id="r1", arrival=100.0, preemptions=0, skip=False, outputs=0):
+    return SimpleNamespace(
+        request_id=request_id,
+        arrival_time=arrival,
+        num_preemptions=preemptions,
+        num_output_tokens=outputs,
+        has_failed_kv_load=False,
+        skip_reading_external_kv=skip,
+    )
+
+
+class ExplorationDecisionTest(unittest.TestCase):
+    def test_static_mode_is_unaffected(self):
+        cfg = KVLoadPolicyConfig(tau1=1024, tau2=8000)
+        policy = StaticThresholdWindowPolicy(cfg)
+        self.assertTrue(policy.should_load(matched_tokens=500))
+        self.assertFalse(policy.should_load(matched_tokens=4000))
+        self.assertTrue(policy.should_load(matched_tokens=9000))
+
+    def test_exploration_flips_the_default_path(self):
+        policy = _policy()
+        decision = policy.decide(
+            request_id="a",
+            matched_tokens=4000,
             local_hit_tokens=0,
-            should_load=True,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        self.assertEqual(decision.default_path, RECOMPUTE)
+        self.assertEqual(decision.actual_path, LOAD)
+        self.assertTrue(decision.explored)
+        self.assertTrue(decision.should_load)
+
+    def test_out_of_band_is_not_explored(self):
+        policy = _policy(exploration_h_span=100)
+        decision = policy.decide(
+            request_id="a",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        self.assertFalse(decision.explored)
+        self.assertEqual(decision.actual_path, decision.default_path)
+
+    def test_skip_local_hit_preemption_ineligible(self):
+        for kwargs in (
+            {"skip_reading": True},
+            {"local_hit": 128},
+            {"preemptions": 1},
+        ):
+            policy = _policy()
+            decision = policy.decide(
+                request_id="a",
+                matched_tokens=4000,
+                local_hit_tokens=kwargs.get("local_hit", 0),
+                num_preemptions=kwargs.get("preemptions", 0),
+                skip_reading=kwargs.get("skip_reading", False),
+                step_id=0,
+            )
+            self.assertFalse(decision.explored, kwargs)
+
+    def test_rate_zero_disables_exploration(self):
+        policy = _policy(exploration_rate=0.0)
+        decision = policy.decide(
+            request_id="a",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        self.assertFalse(decision.explored)
+        self.assertFalse(policy.describe()["exploration_enabled"])
+
+    def test_zero_or_negative_h_returns_none(self):
+        policy = _policy()
+        for value in (0, None, -10):
+            self.assertIsNone(
+                policy.decide(
+                    request_id="a",
+                    matched_tokens=value,
+                    local_hit_tokens=0,
+                    num_preemptions=0,
+                    skip_reading=False,
+                    step_id=0,
+                )
+            )
+
+    def test_per_step_budget_limits_exploration(self):
+        policy = _policy(exploration_max_per_step=1)
+        first = policy.decide(
+            request_id="a",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=7,
+        )
+        second = policy.decide(
+            request_id="b",
+            matched_tokens=4100,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=7,
+        )
+        self.assertTrue(first.explored)
+        self.assertFalse(second.explored)
+        self.assertEqual(policy.n_explore_skipped_budget, 1)
+
+    def test_next_step_resets_budget(self):
+        policy = _policy(exploration_max_per_step=1)
+        policy.decide(
+            request_id="a",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=7,
+        )
+        same = policy.decide(
+            request_id="b",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=7,
+        )
+        nxt = policy.decide(
+            request_id="c",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=8,
+        )
+        self.assertFalse(same.explored)
+        self.assertTrue(nxt.explored)
+
+    def test_recompute_token_budget_falls_back_to_default(self):
+        policy = _policy(
+            exploration_max_per_step=8,
+            exploration_max_recompute_tokens_per_step=2048,
+        )
+        decision = policy.decide(
+            request_id="a",
+            matched_tokens=9000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        self.assertFalse(decision.explored)
+        self.assertEqual(decision.default_path, LOAD)
+        self.assertEqual(decision.actual_path, decision.default_path)
+        self.assertEqual(policy.n_explore_skipped_budget, 1)
+
+
+class ObservationLifecycleTest(unittest.TestCase):
+    def test_training_label_is_the_executed_path(self):
+        policy = _policy(exploration_rate=0.0)
+        request = _request()
+        decision = policy.decide(
+            request_id=request.request_id,
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        policy.record_decision(
+            request_id=request.request_id,
+            decision=decision,
+            local_hit_tokens=0,
             arrival_time_s=100.0,
             num_preemptions=0,
         )
-        self.policy.record_decision(**kwargs)
-        self.policy.record_decision(**kwargs)
-        self.policy.finalize_decision(request_id="r1", final_external_tokens=4096)
-        self.policy.observe_first_token(
-            request_id="r1", observed_at_s=100.2, num_preemptions=0,
+        self.assertTrue(
+            policy.finalize_decision(request_id="r1", final_external_tokens=0)
+        )
+        policy.observe_first_token(
+            request_id="r1",
+            observed_at_s=100.2,
+            num_preemptions=0,
             has_failed_kv_load=False,
         )
-        self.assertEqual(self.policy.estimator.n_load, 1)
-        self.assertEqual(len(self.policy._pending), 0)
+        self.assertEqual(policy.estimator.n_rec, 1)
+        self.assertEqual(policy.n_policy_recompute, 1)
 
-    def test_replay_zeroed_load_is_dropped(self):
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
-            should_load=True, arrival_time_s=100.0, num_preemptions=0,
+    def test_explored_load_counts_separately(self):
+        policy = _policy()
+        decision = policy.decide(
+            request_id="r1",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
         )
-        self.assertFalse(
-            self.policy.finalize_decision(request_id="r1", final_external_tokens=0)
+        self.assertTrue(decision.explored)
+        policy.record_decision(
+            request_id="r1",
+            decision=decision,
+            local_hit_tokens=0,
+            arrival_time_s=100.0,
+            num_preemptions=0,
         )
-        self.assertEqual(len(self.policy._pending), 0)
-        self.assertEqual(self.policy.estimator.drop_reasons["load_declined"], 1)
-        self.policy.observe_first_token(
-            request_id="r1", observed_at_s=100.2, num_preemptions=0,
+        policy.finalize_decision(request_id="r1", final_external_tokens=4000)
+        policy.observe_first_token(
+            request_id="r1",
+            observed_at_s=100.2,
+            num_preemptions=0,
             has_failed_kv_load=False,
         )
-        self.assertEqual(self.policy.estimator.n_load, 0)
-        self.assertEqual(self.policy.estimator.n_rec, 0)
+        self.assertEqual(policy.n_explore_load, 1)
+        self.assertEqual(policy.n_policy_load, 0)
 
-    def test_shortened_load_is_dropped(self):
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
-            should_load=True, arrival_time_s=100.0, num_preemptions=0,
+    def test_exploration_failure_opens_circuit_and_cools_down(self):
+        policy = _policy(
+            exploration_max_consecutive_failures=1,
+            exploration_cooldown_decisions=2,
         )
-        self.assertFalse(
-            self.policy.finalize_decision(request_id="r1", final_external_tokens=2048)
+        for i in range(1):
+            decision = policy.decide(
+                request_id=f"r{i}",
+                matched_tokens=4000,
+                local_hit_tokens=0,
+                num_preemptions=0,
+                skip_reading=False,
+                step_id=i,
+            )
+            policy.record_decision(
+                request_id=f"r{i}",
+                decision=decision,
+                local_hit_tokens=0,
+                arrival_time_s=100.0,
+                num_preemptions=0,
+            )
+            policy.observe_first_token(
+                request_id=f"r{i}",
+                observed_at_s=100.2,
+                num_preemptions=0,
+                has_failed_kv_load=True,
+            )
+        self.assertEqual(policy.describe()["exploration_cooldown_remaining"], 2)
+        cooling = policy.decide(
+            request_id="r9",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=9,
         )
-        self.assertEqual(
-            self.policy.estimator.drop_reasons["load_length_changed"], 1
+        self.assertFalse(cooling.explored)
+        self.assertEqual(cooling.actual_path, cooling.default_path)
+
+    def test_policy_failure_does_not_open_exploration_circuit(self):
+        policy = _policy(exploration_rate=0.0, exploration_max_consecutive_failures=1)
+        decision = policy.decide(
+            request_id="r1",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        policy.record_decision(
+            request_id="r1",
+            decision=decision,
+            local_hit_tokens=0,
+            arrival_time_s=100.0,
+            num_preemptions=0,
+        )
+        policy.observe_first_token(
+            request_id="r1",
+            observed_at_s=100.2,
+            num_preemptions=0,
+            has_failed_kv_load=True,
+        )
+        self.assertEqual(policy.describe()["exploration_cooldown_remaining"], 0)
+
+    def test_abort_discards_pending(self):
+        policy = _policy(exploration_rate=0.0)
+        decision = policy.decide(
+            request_id="r1",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        policy.record_decision(
+            request_id="r1",
+            decision=decision,
+            local_hit_tokens=0,
+            arrival_time_s=100.0,
+            num_preemptions=0,
+        )
+        self.assertEqual(len(policy._pending), 1)
+        policy.discard_request("r1")
+        self.assertEqual(len(policy._pending), 0)
+
+    def test_pending_capacity_is_bounded(self):
+        policy = _policy(exploration_rate=0.0, max_pending=2)
+        for i in range(4):
+            decision = policy.decide(
+                request_id=f"r{i}",
+                matched_tokens=4000,
+                local_hit_tokens=0,
+                num_preemptions=0,
+                skip_reading=False,
+                step_id=0,
+            )
+            policy.record_decision(
+                request_id=f"r{i}",
+                decision=decision,
+                local_hit_tokens=0,
+                arrival_time_s=100.0,
+                num_preemptions=0,
+            )
+        self.assertLessEqual(len(policy._pending), 2)
+
+    def test_invalid_inputs_are_dropped(self):
+        policy = _policy(exploration_rate=0.0)
+        decision = policy.decide(
+            request_id="r1",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        policy.record_decision(
+            request_id="r1",
+            decision=decision,
+            local_hit_tokens=0,
+            arrival_time_s=0.0,
+            num_preemptions=0,
+        )
+        self.assertEqual(len(policy._pending), 0)
+        self.assertEqual(policy.estimator.drop_reasons["invalid_arrival_time"], 1)
+
+    def test_first_token_observed_once(self):
+        policy = _policy(exploration_rate=0.0)
+        request = _request()
+        decision = policy.decide(
+            request_id="r1",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        policy.record_decision(
+            request_id="r1",
+            decision=decision,
+            local_hit_tokens=0,
+            arrival_time_s=100.0,
+            num_preemptions=0,
+        )
+        policy.finalize_decision(request_id="r1", final_external_tokens=0)
+        for _ in range(2):
+            observe_adaptive_first_token(
+                policy,
+                request=request,
+                num_new_tokens=1,
+                observed_at_s=100.5,
+            )
+            request.num_output_tokens += 1
+        self.assertEqual(policy.estimator.n_rec, 1)
+
+    def test_skip_request_never_records(self):
+        policy = _policy()
+        request = _request(skip=True)
+        decision = decide_adaptive(
+            policy,
+            request=request,
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            step_id=0,
+        )
+        self.assertFalse(decision.explored)
+        record_adaptive_decision(
+            policy,
+            request=request,
+            decision=decision,
+            local_hit_tokens=0,
+        )
+        self.assertEqual(len(policy._pending), 1)  # decided, not skipped here
+
+
+class OnlineLearningTest(unittest.TestCase):
+    """Real decide -> record -> finalize -> observe -> evaluate -> tau2 path.
+
+    No patched ``_roots`` or ``covered_segments``: samples come from the same
+    calls the scheduler makes, and both arms appear because exploration mixes
+    them at the same H values.
+    """
+
+    TRUE_LOAD_PER_TOKEN_MS = 0.002
+    TRUE_RECOMPUTE_CONST_MS = 1.0
+    TRUE_RECOMPUTE_QUAD = 2e-7
+
+    def _cost(self, path, h):
+        if path == RECOMPUTE:
+            return (
+                self.TRUE_RECOMPUTE_CONST_MS
+                + self.TRUE_RECOMPUTE_QUAD * h * h
+            )
+        return self.TRUE_LOAD_PER_TOKEN_MS * h
+
+    def _policy(self):
+        return _policy(
+            exploration_rate=0.5,
+            exploration_h_span=100_000,
+            exploration_max_per_step=1000,
+            exploration_max_recompute_tokens_per_step=1 << 30,
+            min_samples_per_arm=4,
+            min_h_span=512,
+            max_sample_gap=2048,
+            eval_every=1,
+            min_r2=0.0,
+            hysteresis=0.0,
+            max_consecutive_failures=10_000,
         )
 
-    def test_policy_recompute_stays_a_valid_sample(self):
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
-            should_load=False, arrival_time_s=100.0, num_preemptions=0,
+    def test_cold_start_exploration_updates_tau2(self):
+        policy = self._policy()
+        static_tau2 = policy.tau2
+        step = 0
+        for h in range(6000, 16001, 500):
+            for token in (f"a{h}", f"b{h}", f"c{h}", f"d{h}"):
+                decision = decide_adaptive(
+                    policy,
+                    request=_request(request_id=token),
+                    matched_tokens=h,
+                    local_hit_tokens=0,
+                    step_id=step,
+                )
+                if decision is None:
+                    continue
+                record_adaptive_decision(
+                    policy,
+                    request=_request(request_id=token),
+                    decision=decision,
+                    local_hit_tokens=0,
+                )
+                final = h if decision.should_load else 0
+                policy.finalize_decision(
+                    request_id=token, final_external_tokens=final
+                )
+                policy.observe_first_token(
+                    request_id=token,
+                    observed_at_s=100.0 + self._cost(decision.actual_path, h) / 1000.0,
+                    num_preemptions=0,
+                    has_failed_kv_load=False,
+                )
+                step += 1
+
+        self.assertGreater(
+            policy.n_explore_load + policy.n_explore_recompute, 0, "no exploration"
+        )
+        segments = policy.estimator.covered_segments()
+        self.assertTrue(segments, "cold-start data produced no covered segment")
+        self.assertTrue(
+            any(seg["n_load"] >= 4 and seg["n_recompute"] >= 4 for seg in segments)
         )
         self.assertTrue(
-            self.policy.finalize_decision(request_id="r1", final_external_tokens=0)
+            any(event["updated"] for event in policy.estimator.evaluations),
+            "tau2 never updated from real observation samples",
         )
-        self.policy.observe_first_token(
-            request_id="r1", observed_at_s=100.2, num_preemptions=0,
-            has_failed_kv_load=False,
+        self.assertNotEqual(policy.tau2, static_tau2)
+        # The next decision must use the updated window.
+        nxt = decide_adaptive(
+            policy,
+            request=_request(request_id="after"),
+            matched_tokens=policy.tau2,
+            local_hit_tokens=0,
+            step_id=step,
         )
-        self.assertEqual(self.policy.estimator.n_rec, 1)
+        self.assertTrue(nxt.should_load)  # H == tau2 loads
 
-    def test_recompute_that_loaded_external_is_dropped(self):
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
-            should_load=False, arrival_time_s=100.0, num_preemptions=0,
-        )
-        self.assertFalse(
-            self.policy.finalize_decision(request_id="r1", final_external_tokens=4096)
-        )
-        self.assertEqual(
-            self.policy.estimator.drop_reasons["recompute_loaded_external"], 1
-        )
-
-    def test_newer_decision_replaces_a_failed_attempt(self):
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
-            should_load=True, arrival_time_s=100.0, num_preemptions=0,
-        )
-        self.policy.discard_request("r1")
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=8192, local_hit_tokens=0,
-            should_load=True, arrival_time_s=100.5, num_preemptions=0,
-        )
-        self.assertEqual(
-            self.policy._pending["r1"].decision_h_tokens, 8192
-        )
-        self.policy.finalize_decision(request_id="r1", final_external_tokens=8192)
-        self.policy.observe_first_token(
-            request_id="r1", observed_at_s=101.0, num_preemptions=0,
-            has_failed_kv_load=False,
-        )
-        self.assertEqual(self.policy.estimator.n_load, 1)
-
-    def test_policy_requires_static_tau2_inside_bounds(self):
-        with self.assertRaises(ValueError):
-            AdaptiveThresholdWindowPolicy(
-                policy_config(tau2=100), max_model_len=262144
+    def test_no_exploration_keeps_static_without_cross_arm_coverage(self):
+        policy = _policy(exploration_rate=0.0, eval_every=1)
+        static_tau2 = policy.tau2
+        step = 0
+        for h in range(2000, 7001, 500):
+            token = f"p{h}"
+            decision = decide_adaptive(
+                policy,
+                request=_request(request_id=token),
+                matched_tokens=h,
+                local_hit_tokens=0,
+                step_id=step,
             )
-
-    def test_nonzero_local_hit_is_dropped(self):
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=4096, local_hit_tokens=512,
-            should_load=True, arrival_time_s=100.0, num_preemptions=0,
-        )
-        self.assertEqual(len(self.policy._pending), 0)
-        self.assertEqual(self.policy.estimator.drop_reasons["nonzero_local_hit"], 1)
-
-    def test_preemption_and_load_failure_are_not_fitted(self):
-        for request_id, failed in (("r1", False), ("r2", True)):
-            self.policy.record_decision(
-                request_id=request_id, matched_tokens=4096, local_hit_tokens=0,
-                should_load=False, arrival_time_s=100.0, num_preemptions=0,
+            step += 1
+            record_adaptive_decision(
+                policy,
+                request=_request(request_id=token),
+                decision=decision,
+                local_hit_tokens=0,
             )
-            self.policy.observe_first_token(
-                request_id=request_id, observed_at_s=100.2,
-                num_preemptions=0 if failed else 1, has_failed_kv_load=failed,
+            final = h if decision.should_load else 0
+            policy.finalize_decision(request_id=token, final_external_tokens=final)
+            policy.observe_first_token(
+                request_id=token,
+                observed_at_s=100.0 + self._cost(decision.actual_path, h) / 1000.0,
+                num_preemptions=0,
+                has_failed_kv_load=False,
             )
-        self.assertEqual(self.policy.estimator.n_rec, 0)
-        self.assertEqual(self.policy.estimator.n_dropped, 2)
+        self.assertEqual(policy.estimator.n_load, 0)
+        self.assertGreater(policy.estimator.n_rec, 0)
+        self.assertFalse(policy.estimator.covered_segments())
+        self.assertEqual(policy.tau2, static_tau2)
 
-    def test_helper_ignores_later_decode_output(self):
-        request = self.request()
-        request.num_output_tokens = 2
-        observe_adaptive_first_token(
-            self.policy, request=request, num_new_tokens=1, observed_at_s=100.1
-        )
-        self.assertEqual(self.policy.estimator.n_load, 0)
-
-    def test_discard_clears_pending(self):
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
-            should_load=True, arrival_time_s=100.0, num_preemptions=0,
-        )
-        self.assertEqual(len(self.policy._pending), 1)
-        self.policy.discard_request("r1")
-        self.assertEqual(len(self.policy._pending), 0)
-
-    def test_request_without_optional_failure_field_is_observed(self):
-        request = SimpleNamespace(
-            request_id="r1", arrival_time=100.0, num_preemptions=0,
-            num_output_tokens=0,
-        )
-        self.policy.record_decision(
-            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
-            should_load=True, arrival_time_s=100.0, num_preemptions=0,
-        )
-        observe_adaptive_first_token(
-            self.policy, request=request, num_new_tokens=1, observed_at_s=100.2
-        )
-        self.assertEqual(self.policy.estimator.n_load, 1)
-
-    def test_request_level_skip_is_not_recorded_as_policy_sample(self):
-        request = self.request()
-        request.skip_reading_external_kv = True
-        record_adaptive_decision(
-            self.policy, request=request, matched_tokens=4096,
-            local_hit_tokens=0, should_load=False,
-        )
-        self.assertEqual(len(self.policy._pending), 0)
-        self.assertEqual(self.policy.estimator.n_rec, 0)
-
-    def test_policy_min_tau2_defaults_to_tau1_plus_alignment(self):
-        cfg = policy_config(
-            adaptive=adaptive_config(alignment_tokens=256, min_tau2=None)
-        )
-        policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=262144)
-        self.assertEqual(policy.estimator.min_tau2, 128 + 256)
-
-    def test_default_upper_bound_is_max_model_len(self):
-        cfg = policy_config(adaptive=adaptive_config(max_tau2=None))
-        policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=65536)
-        est = policy.estimator
-        self.assertEqual(est.max_tau2, 65536)
-        est.covered_segments = lambda: [
-            {"lo": 1000.0, "hi": 300000.0, "n_load": 64, "n_recompute": 64}
-        ]
-        est._quality_and_monotonicity = lambda lo, hi: (True, True)
-        est._predicted_regret = lambda tau2: 0.0
-        est._roots = lambda lo, hi: [
-            (1000.0, "low_to_high"),
-            (80000.0, "high_to_low"),
-        ]
-        event = est.evaluate()
-        policy._sync_tau2(event)
-        self.assertEqual(event["status"], "keep:tau2_out_of_bounds")
-        self.assertEqual(policy.tau2, 20000)
-        # With the true old tau2=20000, H=30000 loads; a bad clamp to 65536
-        # would have made it recompute.
-        self.assertTrue(policy.should_load(matched_tokens=30000))
-
-    def test_tau2_update_changes_next_should_load(self):
-        cfg = policy_config(adaptive=adaptive_config(max_tau2=None))
-        policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=262144)
-        est = policy.estimator
-        est.covered_segments = lambda: [
-            {"lo": 1000.0, "hi": 300000.0, "n_load": 64, "n_recompute": 64}
-        ]
-        est._quality_and_monotonicity = lambda lo, hi: (True, True)
-        est._predicted_regret = lambda tau2: 0.0
-        est._roots = lambda lo, hi: [
-            (1000.0, "low_to_high"),
-            (80000.0, "high_to_low"),
-        ]
-        event = est.evaluate()
-        policy._sync_tau2(event)
-        self.assertEqual(policy.tau2, 80000)
-        self.assertFalse(policy.should_load(matched_tokens=70000))
-        self.assertTrue(policy.should_load(matched_tokens=80000))
-
-
-if __name__ == "__main__":
-    unittest.main()

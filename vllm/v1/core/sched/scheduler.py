@@ -50,13 +50,14 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.kv_load_adaptive import (
     build_adaptive_policy,
+    decide_adaptive,
     discard_adaptive_observation,
     finalize_adaptive_decision,
     observe_adaptive_first_token,
     record_adaptive_decision,
 )
-from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
+from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -1343,26 +1344,34 @@ class Scheduler(SchedulerInterface):
                                 request, block_aligned_local
                             )
                         )
-                        # v3/v3.1: record the policy decision before PR #69843
-                        # turns ext_tokens to zero. Local prefix hits must be
-                        # zero for a valid passive sample (config gate).
+                        # One decision per external lookup. The adaptive
+                        # policy may explore (execute the opposite arm), so the
+                        # same decision drives suppression, the recorded
+                        # observation and the finalize check below.
+                        adaptive_decision = None
                         if (
                             self.kv_load_observer is not None
                             and ext_tokens
                             and not request.skip_reading_external_kv
                         ):
-                            should_load = self.kv_load_observer.should_load(
-                                matched_tokens=ext_tokens
-                            )
-                            record_adaptive_decision(
+                            adaptive_decision = decide_adaptive(
                                 self.kv_load_observer,
                                 request=request,
                                 matched_tokens=ext_tokens,
                                 local_hit_tokens=num_new_local_computed_tokens,
-                                should_load=should_load,
+                                step_id=self.sched_step_seq,
+                            )
+                            record_adaptive_decision(
+                                self.kv_load_observer,
+                                request=request,
+                                decision=adaptive_decision,
+                                local_hit_tokens=num_new_local_computed_tokens,
                             )
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
+                        elif adaptive_decision is not None:
+                            if not adaptive_decision.should_load:
+                                ext_tokens, load_kv_async = 0, False
                         elif (
                             self.kv_load_policy is not None
                             and ext_tokens

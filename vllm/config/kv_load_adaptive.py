@@ -31,6 +31,12 @@ class KVAdaptivePolicyConfig(BaseModel):
     sample_history: int = Field(default=4096, ge=4)
     max_pending: int = Field(default=8192, ge=1)
     require_zero_local_hit: bool = True
+    exploration_rate: float = Field(default=0.01, ge=0.0, le=1.0)
+    exploration_h_span: int = Field(default=4096, ge=1)
+    exploration_max_per_step: int = Field(default=1, ge=1)
+    exploration_max_recompute_tokens_per_step: int = Field(default=8192, ge=1)
+    exploration_max_consecutive_failures: int = Field(default=3, ge=1)
+    exploration_cooldown_decisions: int = Field(default=1000, ge=1)
 
     model_config = ConfigDict(extra="forbid")
 

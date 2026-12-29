@@ -102,13 +102,15 @@ class RLS:
 
 @dataclass(slots=True, frozen=True)
 class KVLoadObservation:
-    """In-memory state joining one scheduling decision to its first token."""
+    """State joining one scheduling decision to its first sampled token."""
 
     request_id: str
     decision_h_tokens: int
     path: Arm
     arrival_time_s: float
     local_hit_tokens: int
+    default_path: Arm = "load"
+    explored: bool = False
 
 
 class OnlineTauEstimator:
@@ -295,15 +297,67 @@ class OnlineTauEstimator:
     def _roots(
         self, lo: float, hi: float
     ) -> list[tuple[float, str]] | None:
-        xs = [lo + (hi - lo) * i / EVAL_GRID_STEPS for i in range(EVAL_GRID_STEPS + 1)]
+        step = (hi - lo) / EVAL_GRID_STEPS
+        # One extra sample outside each end lets a root that sits exactly on
+        # lo or hi still get a direction from a neighbouring sign.
+        xs = [lo - step + step * i for i in range(EVAL_GRID_STEPS + 3)]
         vals = [self.load.predict(x) - self.rec.predict(x) for x in xs]
+
+        # Sign of each sample, treating exact zeros as "no sign" so that a root
+        # sitting on a grid point is detected once, from the surrounding signs.
+        signs: list[int] = []
+        for value in vals:
+            if value > 0.0:
+                signs.append(1)
+            elif value < 0.0:
+                signs.append(-1)
+            else:
+                signs.append(0)
+        if all(sign == 0 for sign in signs):
+            # delta is identically zero: there is no usable crossing.
+            return None
+
         changes: list[tuple[float, str]] = []
+        last_root: float | None = None
+
+        def _push(root: float, kind: str) -> None:
+            nonlocal last_root
+            if root < lo - 1e-9 or root > hi + 1e-9:
+                # The extra samples outside the segment only supply direction.
+                return
+            if last_root is not None and abs(root - last_root) <= 1e-9 * max(
+                1.0, abs(root)
+            ):
+                return
+            changes.append((root, kind))
+            last_root = root
+
         for i in range(len(xs) - 1):
-            if vals[i] * vals[i + 1] < 0.0:
+            left, right = signs[i], signs[i + 1]
+            if left == 0 and right == 0:
+                continue
+            if left == 0:
+                prev = next(
+                    (signs[j] for j in range(i - 1, -1, -1) if signs[j] != 0), 0
+                )
+                if prev and right and prev != right:
+                    _push(xs[i], "low_to_high" if prev < 0 < right else "high_to_low")
+                continue
+            if right == 0:
+                nxt = next(
+                    (signs[j] for j in range(i + 2, len(signs)) if signs[j] != 0), 0
+                )
+                if left and nxt and left != nxt:
+                    _push(
+                        xs[i + 1],
+                        "low_to_high" if left < 0 < nxt else "high_to_low",
+                    )
+                continue
+            if left * right < 0.0:
                 t = vals[i] / (vals[i] - vals[i + 1])
                 root = xs[i] + t * (xs[i + 1] - xs[i])
-                kind = "low_to_high" if vals[i + 1] > 0.0 else "high_to_low"
-                changes.append((root, kind))
+                _push(root, "low_to_high" if right > 0 else "high_to_low")
+
         if len(changes) == 1:
             root, kind = changes[0]
             # A low-to-high single crossing would need tau1 adaptation; only a
@@ -334,8 +388,11 @@ class OnlineTauEstimator:
     def _tau2_in_bounds(self, tau2: int) -> bool:
         return tau2 >= self.min_tau2 and tau2 <= self.max_tau2
 
-    def _predicted_regret(self, tau2: float) -> float | None:
-        segments = self.covered_segments()
+    def _predicted_regret(
+        self, tau2: float, segments: list[dict[str, float]] | None = None
+    ) -> float | None:
+        if segments is None:
+            segments = self.covered_segments()
         if not segments:
             return None
         total = 0.0
@@ -460,7 +517,10 @@ class OnlineTauEstimator:
                             new_value = self._align_tau2(
                                 self.tau2_eff + 0.5 * (candidate - self.tau2_eff)
                             )
-                            if self._tau2_in_bounds(new_value) and new_value != self.tau2_eff:
+                            if (
+                                self._tau2_in_bounds(new_value)
+                                and new_value != self.tau2_eff
+                            ):
                                 self.tau2_eff = new_value
                                 updated = True
                                 status = "update:small_step"
@@ -479,7 +539,7 @@ class OnlineTauEstimator:
             scored = [
                 (regret, candidate)
                 for candidate in choices
-                if (regret := self._predicted_regret(candidate)) is not None
+                if (regret := self._predicted_regret(candidate, segments)) is not None
             ]
             if scored:
                 self.best_regret, self.best_eff = min(scored)
@@ -539,7 +599,11 @@ class OnlineTauEstimator:
             }
         return result
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(
+        self, segments: list[dict[str, float]] | None = None
+    ) -> dict[str, Any]:
+        if segments is None:
+            segments = self.covered_segments()
         return {
             "static_tau1": self.static_tau1,
             "static_tau2": self.static_tau2,
@@ -556,7 +620,7 @@ class OnlineTauEstimator:
                     "n_load": seg["n_load"],
                     "n_recompute": seg["n_recompute"],
                 }
-                for seg in self.covered_segments()
+                for seg in segments
             ],
             "tau1_candidate_last": self.tau1_candidate,
             "best_eff": self.best_eff,

@@ -28,6 +28,9 @@ def adaptive_policy(**overrides):
     values = dict(
         min_tau2=256,
         max_tau2=None,
+        # Scheduler-level tests assert the default window path; exploration is
+        # covered separately by the policy tests.
+        exploration_rate=0.0,
         alignment_tokens=1,
         min_samples_per_arm=5,
         max_consecutive_failures=100,
@@ -207,9 +210,16 @@ def test_tau2_update_is_visible_to_next_should_load():
     assert policy.tau2 == 20000
     # Deterministic root so this integration test does not depend on fitting
     # enough real samples; the scheduler still drives observe/evaluate/sync.
-    estimator._covered = lambda: (1000.0, 300000.0)
+    estimator.covered_segments = lambda: [
+        {
+            "lo": 1000.0,
+            "hi": 300000.0,
+            "n_load": 64,
+            "n_recompute": 64,
+        }
+    ]
     estimator._quality_and_monotonicity = lambda lo, hi: (True, True)
-    estimator._predicted_regret = lambda tau2: 0.0
+    estimator._predicted_regret = lambda tau2, segments=None: 0.0
     estimator._roots = lambda lo, hi: [
         (1000.0, "low_to_high"),
         (80000.0, "high_to_low"),

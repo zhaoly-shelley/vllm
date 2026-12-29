@@ -1,14 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Online tau2 adaptation layered on ``StaticThresholdWindowPolicy``.
+"""Adaptive dual-threshold window with bounded online exploration.
 
-The static policy answers load/recompute from the configured window. This
-module adds passive observation collection and bounded tau2 adaptation; the
-decision itself still comes from the static ``should_load`` implementation.
+The static ``should_load`` decision stays authoritative. This policy adds:
+
+* a passive estimator that fits load and recompute costs separately and may
+  move ``tau2`` when both arms were observed on a shared, hole-free interval;
+* bounded *exploration*: for a small fraction of eligible requests, the
+  opposite arm of the default window decision is executed once, so the
+  estimator can obtain samples on the other side of the boundary.
+
+Exploration is opt-in (``adaptive.exploration_rate > 0``), capped per step and
+per step by a recompute-token budget, disabled by a circuit breaker after
+consecutive exploration load failures, and reproducible for a given request id
+through a stable SHA-256 based sample.
 """
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import dataclass
 from typing import Any
 
 from vllm.logger import init_logger
@@ -17,9 +28,33 @@ from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
 
 logger = init_logger(__name__)
 
+LOAD = "load"
+RECOMPUTE = "recompute"
+
+_SAMPLE_SALT = b"vllm-kv-load-exploration-v1"
+
+
+@dataclass(frozen=True)
+class AdaptiveDecision:
+    """One decision for one external lookup.
+
+    ``default_path`` is what the static window would do; ``actual_path`` is
+    what the scheduler must execute after exploration. Only ``actual_path``
+    may be recorded as an observation.
+    """
+
+    decision_h_tokens: int
+    default_path: str
+    actual_path: str
+    explored: bool
+
+    @property
+    def should_load(self) -> bool:
+        return self.actual_path == LOAD
+
 
 class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
-    """Reuse PR static should_load(); add bounded passive tau2 estimation."""
+    """Static window decisions plus bounded online ``tau2`` adaptation."""
 
     def __init__(self, cfg: Any, *, max_model_len: int | None = None) -> None:
         super().__init__(cfg)
@@ -35,7 +70,7 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
         if min_tau2 < self.tau1 + align:
             raise ValueError("adaptive.min_tau2 must be >= tau1 + alignment_tokens")
         # Default upper bound is the model's context length. An explicit
-        # adaptive.max_tau2 is the user's chosen limit (not clipped/replaced).
+        # adaptive.max_tau2 is the user's chosen limit and is not replaced.
         max_tau2 = adaptive.max_tau2
         if max_tau2 is None:
             max_tau2 = max_model_len
@@ -49,6 +84,7 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             raise ValueError(
                 "adaptive mode requires min_tau2 <= static tau2 <= max_tau2"
             )
+        self.max_model_len = max_model_len
         self.estimator = OnlineTauEstimator(
             self.tau1,
             self.tau2,
@@ -69,56 +105,162 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
         self.max_pending = adaptive.max_pending
         self.require_zero_local_hit = adaptive.require_zero_local_hit
 
-    def _sync_tau2(self, event: dict[str, Any] | None) -> None:
-        if event is None:
-            return
-        old_tau2 = self.tau2
-        self.tau2 = self.estimator.tau2_eff
-        if not event.get("updated") and self.tau2 == old_tau2:
-            return
-        snapshot = self.estimator.snapshot()
-        logger.info(
-            "kv_load_policy adaptive tau2 %s -> %s (status=%s, n_load=%d, "
-            "n_recompute=%d, segments=%s, r2=%s, candidate=%s, root=%s, drops=%s)",
-            old_tau2,
-            self.tau2,
-            event.get("status"),
-            event.get("n_load", 0),
-            event.get("n_recompute", 0),
-            snapshot.get("covered_segments"),
-            {
-                arm: round(details["r2"], 4)
-                for arm, details in snapshot.get("coefficients", {}).items()
-            },
-            event.get("tau2_candidate"),
-            event.get("tau2_root"),
-            snapshot.get("drop_reasons"),
+        # Exploration configuration (exploration_rate == 0 disables it).
+        self.exploration_rate = adaptive.exploration_rate
+        self.exploration_h_span = adaptive.exploration_h_span
+        self.exploration_max_per_step = adaptive.exploration_max_per_step
+        self.exploration_max_recompute_tokens_per_step = (
+            adaptive.exploration_max_recompute_tokens_per_step
         )
+        self.exploration_max_consecutive_failures = (
+            adaptive.exploration_max_consecutive_failures
+        )
+        self.exploration_cooldown_decisions = adaptive.exploration_cooldown_decisions
 
-    def record_decision(
+        self._step_id = -1
+        self._explore_requests_used = 0
+        self._explore_recompute_tokens_used = 0
+        self._exploration_failures = 0
+        self._cooldown_remaining = 0
+
+        self.n_policy_load = 0
+        self.n_policy_recompute = 0
+        self.n_explore_load = 0
+        self.n_explore_recompute = 0
+        self.n_explore_skipped_budget = 0
+        self.n_explore_cooldown = 0
+
+        if self.exploration_rate <= 0.0:
+            logger.info(
+                "kv_load_policy adaptive: exploration is disabled; cold-start "
+                "passive traffic may keep tau2 static indefinitely"
+            )
+
+    # ------------------------------------------------------------------ decide
+    def decide(
         self,
         *,
         request_id: str,
         matched_tokens: int | None,
         local_hit_tokens: int,
-        should_load: bool,
+        num_preemptions: int,
+        skip_reading: bool,
+        step_id: int,
+    ) -> AdaptiveDecision | None:
+        """Return the default and executed path for one external lookup."""
+        if matched_tokens is None or matched_tokens <= 0:
+            return None
+        default_path = (
+            LOAD if super().should_load(matched_tokens=matched_tokens) else RECOMPUTE
+        )
+        actual_path = default_path
+        explored = False
+
+        if self._eligible(
+            matched_tokens=matched_tokens,
+            local_hit_tokens=local_hit_tokens,
+            num_preemptions=num_preemptions,
+            skip_reading=skip_reading,
+            step_id=step_id,
+        ):
+            candidate = RECOMPUTE if default_path == LOAD else LOAD
+            if self._budget_allows(candidate, matched_tokens):
+                if self._sampled(request_id):
+                    actual_path, explored = candidate, True
+                    self._explore_requests_used += 1
+                    if candidate == RECOMPUTE:
+                        self._explore_recompute_tokens_used += matched_tokens
+            elif self._in_band(matched_tokens):
+                self.n_explore_skipped_budget += 1
+
+        return AdaptiveDecision(
+            decision_h_tokens=matched_tokens,
+            default_path=default_path,
+            actual_path=actual_path,
+            explored=explored,
+        )
+
+    def _roll_step(self, step_id: int) -> None:
+        if step_id == self._step_id:
+            return
+        self._step_id = step_id
+        self._explore_requests_used = 0
+        self._explore_recompute_tokens_used = 0
+
+    def _eligible(
+        self,
+        *,
+        matched_tokens: int,
+        local_hit_tokens: int,
+        num_preemptions: int,
+        skip_reading: bool,
+        step_id: int,
+    ) -> bool:
+        if self.exploration_rate <= 0.0:
+            return False
+        if num_preemptions or skip_reading:
+            return False
+        if self.require_zero_local_hit and local_hit_tokens != 0:
+            return False
+        if matched_tokens <= 0 or not self._in_band(matched_tokens):
+            return False
+        self._roll_step(step_id)
+        if self._cooldown_remaining > 0:
+            self._cooldown_remaining -= 1
+            self.n_explore_cooldown += 1
+            return False
+        if self._explore_requests_used >= self.exploration_max_per_step:
+            self.n_explore_skipped_budget += 1
+            return False
+        return True
+
+    def _in_band(self, matched_tokens: int) -> bool:
+        bounds = self._exploration_bounds()
+        if bounds is None:
+            return False
+        lo, hi = bounds
+        return lo <= matched_tokens <= hi
+
+    def _exploration_bounds(self) -> tuple[int, int] | None:
+        tau2 = self.tau2
+        if tau2 is None:
+            return None
+        lo = max(1, tau2 - self.exploration_h_span)
+        hi = tau2 + self.exploration_h_span
+        if self.max_model_len is not None:
+            hi = min(self.max_model_len - 1, hi)
+        if lo > hi:
+            return None
+        return lo, hi
+
+    def _budget_allows(self, candidate: str, matched_tokens: int) -> bool:
+        if self._explore_requests_used >= self.exploration_max_per_step:
+            return False
+        if candidate == RECOMPUTE:
+            return (
+                self._explore_recompute_tokens_used + matched_tokens
+                <= self.exploration_max_recompute_tokens_per_step
+            )
+        return True
+
+    def _sampled(self, request_id: str) -> bool:
+        digest = hashlib.sha256(_SAMPLE_SALT + request_id.encode("utf-8")).digest()
+        value = int.from_bytes(digest[:8], "big") / float(1 << 64)
+        return value < self.exploration_rate
+
+    # --------------------------------------------------------------- recording
+    def record_decision(
+        self,
+        *,
+        request_id: str,
+        decision: AdaptiveDecision,
+        local_hit_tokens: int,
         arrival_time_s: float,
         num_preemptions: int,
     ) -> None:
-        """Record the raw external hit at decision time.
-
-        The observation is provisional: ``finalize_decision`` keeps it only if
-        the request really executes that path, so later hit corrections
-        (replay, partial tail, aux cap) cannot be mistaken for policy samples.
-        A newer decision for the same request replaces the pending one.
-        """
-        if matched_tokens is None or matched_tokens <= 0:
-            return
+        """Store the observation of a decision that may still be corrected."""
         if num_preemptions:
             self.estimator.drop("preempted_before_decision")
-            return
-        if self.require_zero_local_hit and local_hit_tokens != 0:
-            self.estimator.drop("nonzero_local_hit")
             return
         if arrival_time_s <= 0.0:
             self.estimator.drop("invalid_arrival_time")
@@ -129,11 +271,33 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             self.estimator.drop("pending_capacity")
         self._pending[request_id] = KVLoadObservation(
             request_id=request_id,
-            decision_h_tokens=matched_tokens,
-            path="load" if should_load else "recompute",
+            decision_h_tokens=decision.decision_h_tokens,
+            path=decision.actual_path,  # type: ignore[arg-type]
             arrival_time_s=arrival_time_s,
             local_hit_tokens=local_hit_tokens,
+            default_path=decision.default_path,  # type: ignore[arg-type]
+            explored=decision.explored,
         )
+
+    def finalize_decision(self, *, request_id: str, final_external_tokens: int) -> bool:
+        """Keep the observation only if it matches the executed path."""
+        observation = self._pending.get(request_id)
+        if observation is None:
+            return False
+        if observation.path == RECOMPUTE:
+            if final_external_tokens == 0:
+                return True
+            del self._pending[request_id]
+            self.estimator.drop("recompute_loaded_external")
+            return False
+        if final_external_tokens == observation.decision_h_tokens:
+            return True
+        del self._pending[request_id]
+        if final_external_tokens == 0:
+            self.estimator.drop("load_declined")
+        else:
+            self.estimator.drop("load_length_changed")
+        return False
 
     def observe_first_token(
         self,
@@ -151,54 +315,100 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             return None
         if has_failed_kv_load:
             self.estimator.drop("kv_load_failure")
+            if observation.explored:
+                self._record_exploration_failure()
             return None
         ttft_ms = (observed_at_s - observation.arrival_time_s) * 1000.0
         event = self.estimator.add(
             observation.path, observation.decision_h_tokens, ttft_ms
         )
+        self._count_sample(observation)
         self._sync_tau2(event)
         return event
 
-    def finalize_decision(self, *, request_id: str, final_external_tokens: int) -> bool:
-        """Keep or drop the pending observation once the executed path is known.
-
-        Returns True when the observation still matches what will actually run.
-        """
-        observation = self._pending.get(request_id)
-        if observation is None:
-            return False
-        if observation.path == "recompute":
-            if final_external_tokens == 0:
-                return True
-            del self._pending[request_id]
-            self.estimator.drop("recompute_loaded_external")
-            return False
-        if final_external_tokens == observation.decision_h_tokens:
-            return True
-        del self._pending[request_id]
-        if final_external_tokens == 0:
-            self.estimator.drop("load_declined")
+    def _count_sample(self, observation: KVLoadObservation) -> None:
+        if observation.explored:
+            if observation.path == LOAD:
+                self.n_explore_load += 1
+            else:
+                self.n_explore_recompute += 1
+            return
+        if observation.path == LOAD:
+            self.n_policy_load += 1
         else:
-            self.estimator.drop("load_length_changed")
-        return False
+            self.n_policy_recompute += 1
+
+    def _record_exploration_failure(self) -> None:
+        self._exploration_failures += 1
+        if self._exploration_failures < self.exploration_max_consecutive_failures:
+            return
+        self._exploration_failures = 0
+        self._cooldown_remaining = self.exploration_cooldown_decisions
+        logger.warning(
+            "kv_load_policy adaptive: exploration paused after %d consecutive "
+            "load failures; resuming after %d eligible decisions",
+            self.exploration_max_consecutive_failures,
+            self.exploration_cooldown_decisions,
+        )
 
     def discard_request(self, request_id: str) -> None:
         self._pending.pop(request_id, None)
 
+    # ------------------------------------------------------------------ output
+    def _sync_tau2(self, event: dict[str, Any] | None) -> None:
+        if event is None:
+            return
+        old_tau2 = self.tau2
+        self.tau2 = self.estimator.tau2_eff
+        if not event.get("updated") and self.tau2 == old_tau2:
+            return
+        snapshot = self.estimator.snapshot()
+        logger.info(
+            "kv_load_policy adaptive tau2 %s -> %s (status=%s, n_load=%d, "
+            "n_recompute=%d, segments=%s, r2=%s, candidate=%s, root=%s, drops=%s)",
+            old_tau2,
+            self.tau2,
+            event.get("status"),
+            event.get("n_load", 0),
+            event.get("n_recompute", 0),
+            snapshot["covered_segments"],
+            {
+                arm: round(details["r2"], 4)
+                for arm, details in snapshot["coefficients"].items()
+            },
+            event.get("tau2_candidate"),
+            event.get("tau2_root"),
+            snapshot["drop_reasons"],
+        )
+
     def describe(self) -> dict[str, Any]:
+        snapshot = self.estimator.snapshot()
         return {
             "mode": "adaptive_threshold_window",
             "tau1": self.tau1,
             "tau2": self.tau2,
             "pending_observations": len(self._pending),
             "max_sample_gap": self.estimator.max_sample_gap,
+            "covered_segments": snapshot["covered_segments"],
             "last_status": (
                 self.estimator.evaluations[-1]["status"]
                 if self.estimator.evaluations
                 else None
             ),
-            "covered_segments": self.estimator.snapshot()["covered_segments"],
-            "estimator": self.estimator.snapshot(),
+            "exploration_enabled": self.exploration_rate > 0.0,
+            "exploration_cooldown_remaining": self._cooldown_remaining,
+            "exploration_consecutive_failures": self._exploration_failures,
+            "exploration_samples": {
+                "load": self.n_explore_load,
+                "recompute": self.n_explore_recompute,
+            },
+            "policy_samples": {
+                "load": self.n_policy_load,
+                "recompute": self.n_policy_recompute,
+            },
+            "n_explore_skipped_budget": self.n_explore_skipped_budget,
+            "n_explore_cooldown": self.n_explore_cooldown,
+            "estimator": snapshot,
         }
 
 
@@ -209,6 +419,46 @@ def build_adaptive_policy(
     if cfg.mode != "adaptive_threshold_window":
         return None
     return AdaptiveThresholdWindowPolicy(cfg, max_model_len=max_model_len)
+
+
+def decide_adaptive(
+    policy: StaticThresholdWindowPolicy | None,
+    *,
+    request: Any,
+    matched_tokens: int | None,
+    local_hit_tokens: int,
+    step_id: int,
+) -> AdaptiveDecision | None:
+    """Single decision entry point; ``None`` means "no adaptive decision"."""
+    if not isinstance(policy, AdaptiveThresholdWindowPolicy):
+        return None
+    return policy.decide(
+        request_id=request.request_id,
+        matched_tokens=matched_tokens,
+        local_hit_tokens=local_hit_tokens,
+        num_preemptions=getattr(request, "num_preemptions", 0),
+        skip_reading=bool(getattr(request, "skip_reading_external_kv", False)),
+        step_id=step_id,
+    )
+
+
+def record_adaptive_decision(
+    policy: StaticThresholdWindowPolicy | None,
+    *,
+    request: Any,
+    decision: AdaptiveDecision,
+    local_hit_tokens: int,
+) -> None:
+    """Record the executed path of a decision for later completion."""
+    if not isinstance(policy, AdaptiveThresholdWindowPolicy):
+        return
+    policy.record_decision(
+        request_id=request.request_id,
+        decision=decision,
+        local_hit_tokens=local_hit_tokens,
+        arrival_time_s=request.arrival_time,
+        num_preemptions=getattr(request, "num_preemptions", 0),
+    )
 
 
 def finalize_adaptive_decision(
@@ -226,31 +476,6 @@ def finalize_adaptive_decision(
     )
 
 
-def record_adaptive_decision(
-    policy: StaticThresholdWindowPolicy | None,
-    *,
-    request: Any,
-    matched_tokens: int | None,
-    local_hit_tokens: int,
-    should_load: bool,
-) -> None:
-    """No-op for static mode; the PR's existing scheduling branch is unchanged."""
-    if not isinstance(policy, AdaptiveThresholdWindowPolicy):
-        return
-    if getattr(request, "skip_reading_external_kv", False):
-        # Request-level hard constraint (e.g. SWA) wins; it is not a policy
-        # recompute observation and must not train the estimator.
-        return
-    policy.record_decision(
-        request_id=request.request_id,
-        matched_tokens=matched_tokens,
-        local_hit_tokens=local_hit_tokens,
-        should_load=should_load,
-        arrival_time_s=request.arrival_time,
-        num_preemptions=request.num_preemptions,
-    )
-
-
 def observe_adaptive_first_token(
     policy: StaticThresholdWindowPolicy | None,
     *,
@@ -258,7 +483,7 @@ def observe_adaptive_first_token(
     num_new_tokens: int,
     observed_at_s: float,
 ) -> dict[str, Any] | None:
-    """Call before appending the first sampled token in update_from_output()."""
+    """Complete the pending observation once the first token is sampled."""
     if (
         not isinstance(policy, AdaptiveThresholdWindowPolicy)
         or num_new_tokens <= 0

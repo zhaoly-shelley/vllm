@@ -8,11 +8,11 @@ from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from vllm.config.utils import CompileFactors, config
 from vllm.config.kv_load_adaptive import (
     KVAdaptivePolicyConfig,
     validate_adaptive_window_config,
 )
+from vllm.config.utils import CompileFactors, config
 
 KVProducer = Literal["kv_producer", "kv_both"]
 KVConsumer = Literal["kv_consumer", "kv_both"]
