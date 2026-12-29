@@ -1871,7 +1871,7 @@ def test_declined_hit_frees_sync_load_reservation_for_co_scheduled_request():
     scheduler.config = scheduler.config._replace(sync_load_budget_bytes=hit_bytes)
     first = _make_partial_tail_request(scheduler, request_id="a")
     second = _make_partial_tail_request(scheduler, request_id="b")
-    scheduler.manager.lookup.return_value = LookupResult.HIT
+    _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
 
     # Step order is per request: query -> alloc -> update_state_after_alloc.
     assert scheduler.get_num_new_matched_tokens(first, 0) == (28, False)
@@ -1910,7 +1910,7 @@ def test_accepted_hit_consumes_budget_so_later_request_stays_async():
     scheduler.config = scheduler.config._replace(sync_load_budget_bytes=hit_bytes)
     first = _make_partial_tail_request(scheduler, request_id="a")
     second = _make_partial_tail_request(scheduler, request_id="b")
-    scheduler.manager.lookup.return_value = LookupResult.HIT
+    _as_mock(scheduler.manager.lookup).side_effect = _lookup_all(LookupResult.HIT)
 
     assert scheduler.get_num_new_matched_tokens(first, 0) == (28, False)
     scheduler.update_state_after_alloc(

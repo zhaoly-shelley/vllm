@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Incremental adaptive config for PR #69843's KVLoadPolicyConfig.
+"""Adaptive settings for KVLoadPolicyConfig.
 
-Merge this new module as vllm/config/kv_load_adaptive.py. The existing
-KVLoadPolicyConfig remains the owner of mode/tau1/tau2 and static validation.
+``KVLoadPolicyConfig`` owns mode/tau1/tau2 and the static window. This module
+adds the nested ``adaptive`` options plus their cross-field validation.
 """
 
 from typing import Any
@@ -21,6 +21,10 @@ class KVAdaptivePolicyConfig(BaseModel):
     hysteresis: float = Field(default=0.20, ge=0.0, lt=1.0)
     min_samples_per_arm: int = Field(default=30, ge=4)
     min_h_span: int = Field(default=512, ge=1)
+    max_sample_gap: int | None = Field(default=None, ge=1)
+    """Largest gap between adjacent H samples of one arm that still counts as
+    continuous support. ``None`` uses ``min_h_span``. This is a sampling
+    property, unrelated to block/chunk sizes or ``alignment_tokens``."""
     max_consecutive_failures: int = Field(default=8, ge=1)
     min_r2: float = Field(default=0.30, ge=0.0, le=1.0)
     eval_every: int = Field(default=50, ge=1)
@@ -38,7 +42,7 @@ class KVAdaptivePolicyConfig(BaseModel):
 
 
 def validate_adaptive_window_config(cfg: Any) -> None:
-    """Called at the end of PR #69843's existing _check_window()."""
+    """Validate the adaptive block of an adaptive_threshold_window policy."""
     mode = cfg.mode
     adaptive = cfg.adaptive
     if mode == "static_threshold_window":
@@ -63,3 +67,8 @@ def validate_adaptive_window_config(cfg: Any) -> None:
         raise ValueError("adaptive.min_tau2 must be >= tau1 + alignment_tokens")
     if adaptive.max_tau2 is not None and adaptive.max_tau2 < min_tau2:
         raise ValueError("adaptive.max_tau2 must be >= min_tau2")
+    if adaptive.max_sample_gap is not None and adaptive.max_sample_gap < 1:
+        raise ValueError("adaptive.max_sample_gap must be >= 1")
+    max_tau2 = adaptive.max_tau2
+    if max_tau2 is not None and not min_tau2 <= cfg.tau2 <= max_tau2:
+        raise ValueError("adaptive mode requires min_tau2 <= tau2 <= max_tau2")

@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Adaptive extension of PR #69843's StaticThresholdWindowPolicy.
+"""Online tau2 adaptation layered on ``StaticThresholdWindowPolicy``.
 
-Merge as vllm/v1/core/kv_load_adaptive.py. Static decisions and OffloadingConnector
-reservation handling stay in PR #69843; this file adds only online observations
-and tau2 adaptation.
+The static policy answers load/recompute from the configured window. This
+module adds passive observation collection and bounded tau2 adaptation; the
+decision itself still comes from the static ``should_load`` implementation.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from vllm.logger import init_logger
 from vllm.v1.core.kv_load_estimator import KVLoadObservation, OnlineTauEstimator
 from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
+
+logger = init_logger(__name__)
 
 
 class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
@@ -42,6 +45,10 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             )
         if max_tau2 < min_tau2:
             raise ValueError("adaptive.max_tau2 must be >= min_tau2")
+        if not min_tau2 <= self.tau2 <= max_tau2:
+            raise ValueError(
+                "adaptive mode requires min_tau2 <= static tau2 <= max_tau2"
+            )
         self.estimator = OnlineTauEstimator(
             self.tau1,
             self.tau2,
@@ -51,6 +58,7 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             hysteresis=adaptive.hysteresis,
             min_samples=adaptive.min_samples_per_arm,
             min_h_span=adaptive.min_h_span,
+            max_sample_gap=adaptive.max_sample_gap,
             max_failures=adaptive.max_consecutive_failures,
             min_r2=adaptive.min_r2,
             eval_every=adaptive.eval_every,
@@ -62,8 +70,30 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
         self.require_zero_local_hit = adaptive.require_zero_local_hit
 
     def _sync_tau2(self, event: dict[str, Any] | None) -> None:
-        if event is not None:
-            self.tau2 = self.estimator.tau2_eff
+        if event is None:
+            return
+        old_tau2 = self.tau2
+        self.tau2 = self.estimator.tau2_eff
+        if not event.get("updated") and self.tau2 == old_tau2:
+            return
+        snapshot = self.estimator.snapshot()
+        logger.info(
+            "kv_load_policy adaptive tau2 %s -> %s (status=%s, n_load=%d, "
+            "n_recompute=%d, segments=%s, r2=%s, candidate=%s, root=%s, drops=%s)",
+            old_tau2,
+            self.tau2,
+            event.get("status"),
+            event.get("n_load", 0),
+            event.get("n_recompute", 0),
+            snapshot.get("covered_segments"),
+            {
+                arm: round(details["r2"], 4)
+                for arm, details in snapshot.get("coefficients", {}).items()
+            },
+            event.get("tau2_candidate"),
+            event.get("tau2_root"),
+            snapshot.get("drop_reasons"),
+        )
 
     def record_decision(
         self,
@@ -75,8 +105,14 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
         arrival_time_s: float,
         num_preemptions: int,
     ) -> None:
-        """Record before PR #69843 changes an external hit to zero."""
-        if request_id in self._pending or matched_tokens is None or matched_tokens <= 0:
+        """Record the raw external hit at decision time.
+
+        The observation is provisional: ``finalize_decision`` keeps it only if
+        the request really executes that path, so later hit corrections
+        (replay, partial tail, aux cap) cannot be mistaken for policy samples.
+        A newer decision for the same request replaces the pending one.
+        """
+        if matched_tokens is None or matched_tokens <= 0:
             return
         if num_preemptions:
             self.estimator.drop("preempted_before_decision")
@@ -123,6 +159,29 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
         self._sync_tau2(event)
         return event
 
+    def finalize_decision(self, *, request_id: str, final_external_tokens: int) -> bool:
+        """Keep or drop the pending observation once the executed path is known.
+
+        Returns True when the observation still matches what will actually run.
+        """
+        observation = self._pending.get(request_id)
+        if observation is None:
+            return False
+        if observation.path == "recompute":
+            if final_external_tokens == 0:
+                return True
+            del self._pending[request_id]
+            self.estimator.drop("recompute_loaded_external")
+            return False
+        if final_external_tokens == observation.decision_h_tokens:
+            return True
+        del self._pending[request_id]
+        if final_external_tokens == 0:
+            self.estimator.drop("load_declined")
+        else:
+            self.estimator.drop("load_length_changed")
+        return False
+
     def discard_request(self, request_id: str) -> None:
         self._pending.pop(request_id, None)
 
@@ -132,6 +191,13 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             "tau1": self.tau1,
             "tau2": self.tau2,
             "pending_observations": len(self._pending),
+            "max_sample_gap": self.estimator.max_sample_gap,
+            "last_status": (
+                self.estimator.evaluations[-1]["status"]
+                if self.estimator.evaluations
+                else None
+            ),
+            "covered_segments": self.estimator.snapshot()["covered_segments"],
             "estimator": self.estimator.snapshot(),
         }
 
@@ -139,10 +205,25 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
 def build_adaptive_policy(
     cfg: Any, *, max_model_len: int | None = None
 ) -> AdaptiveThresholdWindowPolicy | None:
-    """Return None for static mode so PR #69843 keeps its original constructor."""
+    """Return None for static mode so the static policy stays in charge."""
     if cfg.mode != "adaptive_threshold_window":
         return None
     return AdaptiveThresholdWindowPolicy(cfg, max_model_len=max_model_len)
+
+
+def finalize_adaptive_decision(
+    policy: StaticThresholdWindowPolicy | None,
+    *,
+    request: Any,
+    num_external_tokens: int,
+) -> bool:
+    """Keep the pending observation only if it matches the executed path."""
+    if not isinstance(policy, AdaptiveThresholdWindowPolicy):
+        return False
+    return policy.finalize_decision(
+        request_id=request.request_id,
+        final_external_tokens=num_external_tokens,
+    )
 
 
 def record_adaptive_decision(

@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Incremental tests; PR #69843's static-window tests are not duplicated."""
+"""Unit tests for the adaptive KV-load policy.
+
+Two groups: the estimator/policy state machine (synthetic fits), and the
+passive observation pipeline (real record/observe calls). None of them claims
+to prove that production traffic produces a covered domain.
+"""
 
 from __future__ import annotations
 
@@ -11,19 +16,13 @@ from vllm.config.kv_load_adaptive import (
     KVAdaptivePolicyConfig,
     validate_adaptive_window_config,
 )
+from vllm.v1.core.kv_load_adaptive import (
+    AdaptiveThresholdWindowPolicy,
+    finalize_adaptive_decision,
+    observe_adaptive_first_token,
+    record_adaptive_decision,
+)
 from vllm.v1.core.kv_load_estimator import OnlineTauEstimator
-
-try:
-    from vllm.v1.core.kv_load_adaptive import (
-        AdaptiveThresholdWindowPolicy,
-        observe_adaptive_first_token,
-        record_adaptive_decision,
-    )
-except ModuleNotFoundError:
-    # Host-only estimator tests do not fabricate the PR-owned static module.
-    AdaptiveThresholdWindowPolicy = None
-    observe_adaptive_first_token = None
-    record_adaptive_decision = None
 
 
 def adaptive_config(**overrides):
@@ -53,7 +52,8 @@ def policy_config(**overrides):
     return SimpleNamespace(**values)
 
 
-class EstimatorTest(unittest.TestCase):
+class EstimatorStateMachineTest(unittest.TestCase):
+    """Synthetic fits; these exercise the update state machine only."""
     def make_estimator(self, **overrides):
         values = dict(
             static_tau1=128,
@@ -62,6 +62,7 @@ class EstimatorTest(unittest.TestCase):
             max_tau2=262144,
             min_samples=5,
             min_h_span=512,
+            max_sample_gap=1024,
             min_r2=0.1,
             hysteresis=0.0,
             max_failures=100,
@@ -119,7 +120,9 @@ class EstimatorTest(unittest.TestCase):
         )
         values.update(overrides)
         est = self.make_estimator(**values)
-        est._covered = lambda: (1000.0, 300000.0)
+        est.covered_segments = lambda: [
+            {"lo": 1000.0, "hi": 300000.0, "n_load": 64, "n_recompute": 64}
+        ]
         est._quality_and_monotonicity = lambda lo, hi: (True, True)
         est._predicted_regret = lambda tau2: 0.0
         est._roots = lambda lo, hi: [
@@ -166,13 +169,76 @@ class EstimatorTest(unittest.TestCase):
         self.assertEqual(est.tau2_eff, 19000)
         self.assertEqual(est.best_eff, 19000)
 
+    def test_insufficient_domain_clears_stale_candidates(self):
+        # A valid candidate in one round must not leak into a later
+        # insufficient/gates round.
+        est = self._synthetic_estimator(19000)
+        first = est.evaluate()
+        self.assertIsNotNone(first["tau2_candidate"])
+        est.covered_segments = lambda: []
+        second = est.evaluate()
+        self.assertEqual(second["status"], "keep:insufficient")
+        self.assertIsNone(second["tau2_candidate"])
+        self.assertIsNone(second["tau1_candidate"])
+        self.assertIsNone(est.current_candidate)
+        self.assertIsNone(est.tau1_candidate)
+
+    def test_sample_hole_is_not_covered(self):
+        # Global min/max overlap, but a hole wider than max_sample_gap splits
+        # the load support, so nothing may be fitted across it.
+        est = self.make_estimator(min_samples=4, min_h_span=512, max_sample_gap=512)
+        for h in (1000, 1300, 1600, 1900, 2200):
+            est.add("recompute", h, 100.0)
+            est.add("load", h, 110.0)
+        for h in (6000, 6300, 6600, 6900, 7200):
+            est.add("recompute", h, 100.0 + 0.001 * h)
+            est.add("load", h, 110.0)
+        est.covered_segments = lambda: OnlineTauEstimator.covered_segments(est)
+        segments = est.covered_segments()
+        self.assertEqual(len(segments), 2, segments)
+        for seg in segments:
+            self.assertLessEqual(seg["hi"] - seg["lo"], 1224)
+        # No segment may span the 2000..6000 hole.
+        self.assertFalse(
+            any(seg["lo"] <= 3000 <= seg["hi"] for seg in segments)
+        )
+
+    def test_window_without_internal_load_samples_is_not_updated(self):
+        # Passive data where LOAD only happens below tau1 and above tau2: the
+        # window interior has no load samples, so the two arms do not share a
+        # dense covered segment there and tau2 must stay put.
+        est = self.make_estimator(min_samples=4, min_h_span=512, max_sample_gap=1024)
+        for h in (500, 800, 1200, 1600):
+            est.add("load", h, 110.0)
+        for h in (2400, 3200, 4000, 4800, 5600, 6400):
+            est.add("recompute", h, 100.0)
+        for h in (9000, 9500, 10000, 10500):
+            est.add("load", h, 150.0)
+        event = est.evaluate()
+        self.assertEqual(event["status"], "keep:insufficient")
+        self.assertEqual(est.tau2_eff, est.static_tau2)
+
+    def test_dual_window_still_works_on_a_dense_shared_segment(self):
+        # Pure state-machine coverage check: dense samples of both arms in one
+        # continuous segment. Shows the algorithm, not that passive traffic
+        # produces such a segment.
+        est = self.make_estimator(min_samples=4, min_h_span=512, max_sample_gap=1024)
+        for h in range(1000, 12001, 1000):
+            est.add("load", h, 0.002 * h)
+            est.add("recompute", h, 1.0 + 2e-7 * h * h)
+        event = est.evaluate()
+        self.assertEqual(event["gates"]["segments"][0]["n_load"], 12)
+        self.assertIn(event["status"], ("update", "keep:hysteresis"))
+
     def test_small_step_hysteresis_after_three_same_side_evals(self):
         # v3.1: >=20% deviation updates immediately; same-side >=3 small
         # deviations move half-way. Patch the fitting inputs so the hysteresis
         # state machine itself is exercised deterministically.
         est = self.make_estimator(hysteresis=0.2, max_failures=100,
                                   min_samples=5, min_h_span=512)
-        est._covered = lambda: (1000.0, 30000.0)
+        est.covered_segments = lambda: [
+            {"lo": 1000.0, "hi": 30000.0, "n_load": 64, "n_recompute": 64}
+        ]
         est._quality_and_monotonicity = lambda lo, hi: (True, True)
         est._predicted_regret = lambda tau2: 0.0
         events = []
@@ -234,7 +300,6 @@ class ConfigTest(unittest.TestCase):
             validate_adaptive_window_config(bad_max)
 
 
-@unittest.skipIf(AdaptiveThresholdWindowPolicy is None, "requires PR #69843 sources")
 class AdaptiveObservationTest(unittest.TestCase):
     def setUp(self):
         self.policy = AdaptiveThresholdWindowPolicy(policy_config(), max_model_len=262144)
@@ -260,12 +325,94 @@ class AdaptiveObservationTest(unittest.TestCase):
         )
         self.policy.record_decision(**kwargs)
         self.policy.record_decision(**kwargs)
+        self.policy.finalize_decision(request_id="r1", final_external_tokens=4096)
         self.policy.observe_first_token(
             request_id="r1", observed_at_s=100.2, num_preemptions=0,
             has_failed_kv_load=False,
         )
         self.assertEqual(self.policy.estimator.n_load, 1)
         self.assertEqual(len(self.policy._pending), 0)
+
+    def test_replay_zeroed_load_is_dropped(self):
+        self.policy.record_decision(
+            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
+            should_load=True, arrival_time_s=100.0, num_preemptions=0,
+        )
+        self.assertFalse(
+            self.policy.finalize_decision(request_id="r1", final_external_tokens=0)
+        )
+        self.assertEqual(len(self.policy._pending), 0)
+        self.assertEqual(self.policy.estimator.drop_reasons["load_declined"], 1)
+        self.policy.observe_first_token(
+            request_id="r1", observed_at_s=100.2, num_preemptions=0,
+            has_failed_kv_load=False,
+        )
+        self.assertEqual(self.policy.estimator.n_load, 0)
+        self.assertEqual(self.policy.estimator.n_rec, 0)
+
+    def test_shortened_load_is_dropped(self):
+        self.policy.record_decision(
+            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
+            should_load=True, arrival_time_s=100.0, num_preemptions=0,
+        )
+        self.assertFalse(
+            self.policy.finalize_decision(request_id="r1", final_external_tokens=2048)
+        )
+        self.assertEqual(
+            self.policy.estimator.drop_reasons["load_length_changed"], 1
+        )
+
+    def test_policy_recompute_stays_a_valid_sample(self):
+        self.policy.record_decision(
+            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
+            should_load=False, arrival_time_s=100.0, num_preemptions=0,
+        )
+        self.assertTrue(
+            self.policy.finalize_decision(request_id="r1", final_external_tokens=0)
+        )
+        self.policy.observe_first_token(
+            request_id="r1", observed_at_s=100.2, num_preemptions=0,
+            has_failed_kv_load=False,
+        )
+        self.assertEqual(self.policy.estimator.n_rec, 1)
+
+    def test_recompute_that_loaded_external_is_dropped(self):
+        self.policy.record_decision(
+            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
+            should_load=False, arrival_time_s=100.0, num_preemptions=0,
+        )
+        self.assertFalse(
+            self.policy.finalize_decision(request_id="r1", final_external_tokens=4096)
+        )
+        self.assertEqual(
+            self.policy.estimator.drop_reasons["recompute_loaded_external"], 1
+        )
+
+    def test_newer_decision_replaces_a_failed_attempt(self):
+        self.policy.record_decision(
+            request_id="r1", matched_tokens=4096, local_hit_tokens=0,
+            should_load=True, arrival_time_s=100.0, num_preemptions=0,
+        )
+        self.policy.discard_request("r1")
+        self.policy.record_decision(
+            request_id="r1", matched_tokens=8192, local_hit_tokens=0,
+            should_load=True, arrival_time_s=100.5, num_preemptions=0,
+        )
+        self.assertEqual(
+            self.policy._pending["r1"].decision_h_tokens, 8192
+        )
+        self.policy.finalize_decision(request_id="r1", final_external_tokens=8192)
+        self.policy.observe_first_token(
+            request_id="r1", observed_at_s=101.0, num_preemptions=0,
+            has_failed_kv_load=False,
+        )
+        self.assertEqual(self.policy.estimator.n_load, 1)
+
+    def test_policy_requires_static_tau2_inside_bounds(self):
+        with self.assertRaises(ValueError):
+            AdaptiveThresholdWindowPolicy(
+                policy_config(tau2=100), max_model_len=262144
+            )
 
     def test_nonzero_local_hit_is_dropped(self):
         self.policy.record_decision(
@@ -341,7 +488,9 @@ class AdaptiveObservationTest(unittest.TestCase):
         policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=65536)
         est = policy.estimator
         self.assertEqual(est.max_tau2, 65536)
-        est._covered = lambda: (1000.0, 300000.0)
+        est.covered_segments = lambda: [
+            {"lo": 1000.0, "hi": 300000.0, "n_load": 64, "n_recompute": 64}
+        ]
         est._quality_and_monotonicity = lambda lo, hi: (True, True)
         est._predicted_regret = lambda tau2: 0.0
         est._roots = lambda lo, hi: [
@@ -360,7 +509,9 @@ class AdaptiveObservationTest(unittest.TestCase):
         cfg = policy_config(adaptive=adaptive_config(max_tau2=None))
         policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=262144)
         est = policy.estimator
-        est._covered = lambda: (1000.0, 300000.0)
+        est.covered_segments = lambda: [
+            {"lo": 1000.0, "hi": 300000.0, "n_load": 64, "n_recompute": 64}
+        ]
         est._quality_and_monotonicity = lambda lo, hi: (True, True)
         est._predicted_regret = lambda tau2: 0.0
         est._roots = lambda lo, hi: [

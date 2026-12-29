@@ -51,6 +51,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.kv_load_adaptive import (
     build_adaptive_policy,
     discard_adaptive_observation,
+    finalize_adaptive_decision,
     observe_adaptive_first_token,
     record_adaptive_decision,
 )
@@ -191,6 +192,11 @@ class Scheduler(SchedulerInterface):
         # will have a corresponding KVConnector with Role=WORKER.
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
         self.connector = None
+        # The adaptive observer is optional and independent of the connector:
+        # initialization must not depend on whether a KV connector exists,
+        # because the observation hooks run for every request.
+        self.kv_load_policy: StaticThresholdWindowPolicy | None = None
+        self.kv_load_observer: Any | None = None
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
@@ -1491,11 +1497,26 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens > 0
                         and self.kv_cache_manager.defers_hit(new_computed_blocks)
                     ):
+                        discard_adaptive_observation(
+                            self.kv_load_observer, request_id=request.request_id
+                        )
                         skip_request(request_queue)
                         continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
+                        discard_adaptive_observation(
+                            self.kv_load_observer, request_id=request.request_id
+                        )
                         skip_request(request_queue)
                         continue
+
+                    # The external hit is final here: replay trimming, partial
+                    # tails and aux caps have all been applied. Keep the
+                    # observation only if it matches the path that will run.
+                    finalize_adaptive_decision(
+                        self.kv_load_observer,
+                        request=request,
+                        num_external_tokens=num_external_computed_tokens,
+                    )
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats and request.num_preemptions <= 0:
@@ -1675,6 +1696,9 @@ class Scheduler(SchedulerInterface):
                         # The request cannot be scheduled. Release any encoder
                         # cache hits pinned before num_new_tokens dropped to 0,
                         # unless queued for mismatch error cleanup.
+                        discard_adaptive_observation(
+                            self.kv_load_observer, request_id=request.request_id
+                        )
                         # Encoder-decoder models skip check_and_update_cache and
                         # their free() unconditionally adds slots.
                         if (
@@ -1749,6 +1773,9 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    discard_adaptive_observation(
+                        self.kv_load_observer, request_id=request.request_id
+                    )
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager. Encoder-decoder models allocate only after scheduling.

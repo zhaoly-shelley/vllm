@@ -46,7 +46,7 @@ def adaptive_policy(**overrides):
     )
 
 
-def make_scheduler(policy, *, matched_tokens=2048, max_model_len=8192):
+def make_scheduler(policy, *, matched_tokens=2048, max_model_len=65536):
     return create_scheduler(
         model=MODEL,
         max_model_len=max_model_len,
@@ -56,6 +56,19 @@ def make_scheduler(policy, *, matched_tokens=2048, max_model_len=8192):
         enable_prefix_caching=False,
         use_kv_connector=mock_kv(matched_tokens, False),
         kv_load_policy=policy,
+        skip_tokenizer_init=True,
+    )
+
+
+def make_scheduler_without_connector(*, max_model_len=8192):
+    return create_scheduler(
+        model=MODEL,
+        max_model_len=max_model_len,
+        max_num_batched_tokens=4096,
+        num_blocks=10000,
+        block_size=16,
+        enable_prefix_caching=False,
+        use_kv_connector=None,
         skip_tokenizer_init=True,
     )
 
@@ -99,6 +112,24 @@ def test_adaptive_init_observer_is_the_policy():
     scheduler = make_scheduler(adaptive_policy())
     assert scheduler.kv_load_observer is scheduler.kv_load_policy
     assert isinstance(scheduler.kv_load_policy, AdaptiveThresholdWindowPolicy)
+
+
+def test_plain_scheduler_without_connector_runs_full_request_lifecycle():
+    """No KV connector: the observation hooks must be inert, not AttributeError."""
+    scheduler = make_scheduler_without_connector()
+    assert scheduler.connector is None
+    assert scheduler.kv_load_policy is None
+    assert scheduler.kv_load_observer is None
+
+    request = make_request(num_tokens=256)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    update_first_token(scheduler, output, request)
+    assert request.num_output_tokens == 1
+    # Freeing the request hits _free_request(), the second hook that used to
+    # dereference the missing observer.
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.requests.get(request.request_id) is None
 
 
 def test_static_init_keeps_observer_none_and_zeroes_recompute_hit():

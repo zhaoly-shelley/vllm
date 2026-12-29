@@ -130,6 +130,7 @@ class OnlineTauEstimator:
         hysteresis: float = DEFAULT_HYSTERESIS,
         min_samples: int = DEFAULT_MIN_SAMPLES,
         min_h_span: int = DEFAULT_MIN_H_SPAN,
+        max_sample_gap: int | None = None,
         max_failures: int = DEFAULT_MAX_FAILURES,
         min_r2: float = DEFAULT_MIN_R2,
         eval_every: int = DEFAULT_EVAL_EVERY,
@@ -170,6 +171,11 @@ class OnlineTauEstimator:
         self.hysteresis = hysteresis
         self.min_samples = min_samples
         self.min_h_span = min_h_span
+        if max_sample_gap is None:
+            max_sample_gap = min_h_span
+        if max_sample_gap < 1:
+            raise ValueError("max_sample_gap must be >= 1")
+        self.max_sample_gap = max_sample_gap
         self.max_failures = max_failures
         self.min_r2 = min_r2
         self.eval_every = eval_every
@@ -223,28 +229,72 @@ class OnlineTauEstimator:
             return None
         return min(samples), max(samples)
 
-    def _covered(self) -> tuple[float, float] | None:
-        ld = self._domain(self.samples["load"])
-        rd = self._domain(self.samples["recompute"])
-        if ld is None or rd is None:
-            return None
-        lo, hi = max(ld[0], rd[0]), min(ld[1], rd[1])
-        if (
-            hi - lo < self.min_h_span
-            or len(self.samples["load"]) < self.min_samples
-            or len(self.samples["recompute"]) < self.min_samples
-        ):
-            return None
-        return lo, hi
+    def _support_segments(self, arm: Arm) -> list[tuple[float, float, int]]:
+        """Continuous support intervals of one arm, split at sample holes."""
+        ordered = sorted(self.samples[arm])
+        if not ordered:
+            return []
+        segments: list[tuple[float, float, int]] = []
+        lo = prev = ordered[0]
+        count = 1
+        for h in ordered[1:]:
+            if h - prev > self.max_sample_gap:
+                segments.append((lo, prev, count))
+                lo, count = h, 0
+            prev = h
+            count += 1
+        segments.append((lo, prev, count))
+        return segments
 
-    def _both_sides_measured(self, root: float) -> bool:
+    def _segment_samples(self, arm: Arm, lo: float, hi: float) -> list[float]:
+        return [h for h in self.samples[arm] if lo <= h <= hi]
+
+    def covered_segments(self) -> list[dict[str, float]]:
+        """Segments where both arms have real, dense-enough samples.
+
+        A segment is usable only when it is wide enough, holds at least
+        ``min_samples`` samples of *each* arm, and both arms actually span it.
+        Samples outside such a segment are never used for roots or regret.
+        """
+        load_segments = self._support_segments("load")
+        rec_segments = self._support_segments("recompute")
+        covered: list[dict[str, float]] = []
+        for lo_a, hi_a, _ in load_segments:
+            for lo_b, hi_b, _ in rec_segments:
+                lo, hi = max(lo_a, lo_b), min(hi_a, hi_b)
+                if hi - lo < self.min_h_span:
+                    continue
+                n_load = len(self._segment_samples("load", lo, hi))
+                n_rec = len(self._segment_samples("recompute", lo, hi))
+                if n_load < self.min_samples or n_rec < self.min_samples:
+                    continue
+                covered.append(
+                    {"lo": lo, "hi": hi, "n_load": n_load, "n_recompute": n_rec}
+                )
+        covered.sort(key=lambda seg: (seg["hi"] - seg["lo"]), reverse=True)
+        return covered
+
+    def _covered(self) -> tuple[float, float] | None:
+        """Widest usable segment (kept for callers that need one interval)."""
+        segments = self.covered_segments()
+        if not segments:
+            return None
+        return segments[0]["lo"], segments[0]["hi"]
+
+    def _both_sides_measured(
+        self, root: float, lo: float, hi: float
+    ) -> bool:
+        """Both arms have measured samples strictly on each side of ``root``,
+        within the same covered segment."""
         return all(
-            any(h < root for h in self.samples[arm])
-            and any(h > root for h in self.samples[arm])
+            any(lo <= h < root for h in self.samples[arm])
+            and any(root < h <= hi for h in self.samples[arm])
             for arm in ("load", "recompute")
         )
 
-    def _roots(self, lo: float, hi: float) -> list[tuple[float, str]] | None:
+    def _roots(
+        self, lo: float, hi: float
+    ) -> list[tuple[float, str]] | None:
         xs = [lo + (hi - lo) * i / EVAL_GRID_STEPS for i in range(EVAL_GRID_STEPS + 1)]
         vals = [self.load.predict(x) - self.rec.predict(x) for x in xs]
         changes: list[tuple[float, str]] = []
@@ -256,9 +306,9 @@ class OnlineTauEstimator:
                 changes.append((root, kind))
         if len(changes) == 1:
             root, kind = changes[0]
-            # A low-to-high single crossing needs tau1 adaptation or an
-            # unbounded recompute region, neither of which v3.1 permits.
-            if kind != "high_to_low" or not self._both_sides_measured(root):
+            # A low-to-high single crossing would need tau1 adaptation; only a
+            # single high-to-low crossing is representable with tau1 fixed.
+            if kind != "high_to_low" or not self._both_sides_measured(root, lo, hi):
                 return None
             return changes
         if len(changes) != 2:
@@ -266,7 +316,9 @@ class OnlineTauEstimator:
         (r1, k1), (r2, k2) = changes
         if k1 != "low_to_high" or k2 != "high_to_low" or r1 >= r2:
             return None
-        if not self._both_sides_measured(r1) or not self._both_sides_measured(r2):
+        if not self._both_sides_measured(r1, lo, hi) or not self._both_sides_measured(
+            r2, lo, hi
+        ):
             return None
         return changes
 
@@ -283,40 +335,73 @@ class OnlineTauEstimator:
         return tau2 >= self.min_tau2 and tau2 <= self.max_tau2
 
     def _predicted_regret(self, tau2: float) -> float | None:
-        domain = self._covered()
-        if domain is None:
+        segments = self.covered_segments()
+        if not segments:
             return None
-        lo, hi = domain
         total = 0.0
-        for i in range(EVAL_GRID_STEPS + 1):
-            h = lo + (hi - lo) * i / EVAL_GRID_STEPS
-            lp, rp = self.load.predict(h), self.rec.predict(h)
-            selected = rp if self.static_tau1 < h < tau2 else lp
-            total += selected - min(lp, rp)
-        return total / (EVAL_GRID_STEPS + 1)
+        weight = 0.0
+        for seg in segments:
+            lo, hi = seg["lo"], seg["hi"]
+            width = hi - lo
+            if width <= 0:
+                continue
+            seg_total = 0.0
+            for i in range(EVAL_GRID_STEPS + 1):
+                h = lo + width * i / EVAL_GRID_STEPS
+                lp, rp = self.load.predict(h), self.rec.predict(h)
+                selected = rp if self.static_tau1 < h < tau2 else lp
+                seg_total += selected - min(lp, rp)
+            total += width * (seg_total / (EVAL_GRID_STEPS + 1))
+            weight += width
+        if weight <= 0.0:
+            return None
+        return total / weight
 
     def evaluate(self) -> dict[str, Any]:
-        gates: dict[str, Any] = {"mode": "adaptive_threshold_window_v31"}
+        gates: dict[str, Any] = {"mode": "adaptive_threshold_window"}
         status = "keep"
         updated = False
         valid_fit = False
         raw_tau2_root: float | None = None
         aligned_tau2: int | None = None
-        domain = self._covered()
-        if domain is None:
+        # Candidates describe this evaluation only; never carry a stale one.
+        self.current_candidate = None
+        self.tau1_candidate = None
+        segments = self.covered_segments()
+        if not segments:
             gates.update(
                 sufficient_domain=False,
-                reason="insufficient samples or thin shared domain",
+                reason="no covered segment with dense samples of both arms",
+                segments=[],
+                max_sample_gap=self.max_sample_gap,
             )
             status = "keep:insufficient"
         else:
-            lo, hi = domain
-            roots = self._roots(lo, hi)
+            chosen: dict[str, float] | None = None
+            roots: list[tuple[float, str]] | None = None
+            for seg in segments:
+                seg_roots = self._roots(seg["lo"], seg["hi"])
+                if seg_roots is not None:
+                    chosen, roots = seg, seg_roots
+                    break
+            if chosen is None:
+                chosen = segments[0]
+            lo, hi = chosen["lo"], chosen["hi"]
             quality, monotone = self._quality_and_monotonicity(lo, hi)
             self.tau1_candidate = roots[0][0] if roots and len(roots) == 2 else None
             gates.update(
                 sufficient_domain=True,
                 domain=[round(lo, 1), round(hi, 1)],
+                segments=[
+                    {
+                        "lo": round(seg["lo"], 1),
+                        "hi": round(seg["hi"], 1),
+                        "n_load": seg["n_load"],
+                        "n_recompute": seg["n_recompute"],
+                    }
+                    for seg in segments
+                ],
+                max_sample_gap=self.max_sample_gap,
                 window_shape=roots is not None,
                 shape=(
                     "window"
@@ -330,8 +415,8 @@ class OnlineTauEstimator:
                 ),
                 recompute_monotone=monotone,
                 fit_quality=quality,
-                n_load_window=len(self.samples["load"]),
-                n_recompute_window=len(self.samples["recompute"]),
+                n_load_window=chosen["n_load"],
+                n_recompute_window=chosen["n_recompute"],
                 tau2_min=self.min_tau2,
                 tau2_max=self.max_tau2,
             )
@@ -460,6 +545,19 @@ class OnlineTauEstimator:
             "static_tau2": self.static_tau2,
             "tau1_effective": self.static_tau1,
             "tau2_effective": self.tau2_eff,
+            "tau2_min": self.min_tau2,
+            "tau2_max": self.max_tau2,
+            "min_h_span": self.min_h_span,
+            "max_sample_gap": self.max_sample_gap,
+            "covered_segments": [
+                {
+                    "lo": round(seg["lo"], 1),
+                    "hi": round(seg["hi"], 1),
+                    "n_load": seg["n_load"],
+                    "n_recompute": seg["n_recompute"],
+                }
+                for seg in self.covered_segments()
+            ],
             "tau1_candidate_last": self.tau1_candidate,
             "best_eff": self.best_eff,
             "n_load": self.n_load,
