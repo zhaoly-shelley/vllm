@@ -12,7 +12,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class KVAdaptivePolicyConfig(BaseModel):
-    """Passive online tau2 settings; inactive unless adaptive mode is selected."""
+    """Online tau2 adaptation settings; inactive unless adaptive mode is set.
+
+    The policy observes its own decisions passively, and optionally executes
+    the opposite arm for a small fraction of eligible requests so that both
+    arms can be measured near the current threshold. Exploration changes the
+    executed path of those requests, is bounded per scheduler step and by a
+    recompute-token budget, and is paused after consecutive exploration
+    failures. ``exploration_rate=0`` disables it entirely.
+    """
 
     min_tau2: int | None = None
     max_tau2: int | None = None  # None -> model_config.max_model_len
@@ -34,7 +42,7 @@ class KVAdaptivePolicyConfig(BaseModel):
     exploration_rate: float = Field(default=0.01, ge=0.0, le=1.0)
     exploration_h_span: int = Field(default=4096, ge=1)
     exploration_max_per_step: int = Field(default=1, ge=1)
-    exploration_max_recompute_tokens_per_step: int = Field(default=8192, ge=1)
+    exploration_max_recompute_tokens_per_step: int = Field(default=32768, ge=1)
     exploration_max_consecutive_failures: int = Field(default=3, ge=1)
     exploration_cooldown_decisions: int = Field(default=1000, ge=1)
 

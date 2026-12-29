@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Passive two-arm RLS estimator for adaptive KV load/recompute windows.
+"""Two-arm RLS estimator for the adaptive KV load/recompute window.
 
-PR #69843 owns static-window semantics and should_load(). This module contains
-only the new v3/v3.1 estimation logic. Inputs are the incremental external-hit
-length at the scheduler decision point and server-side TTFT in milliseconds.
-Only tau2 is adapted; tau1 remains the static PR-configured value.
+The estimator consumes the incremental external-hit length reported at the
+scheduler decision point and the server-side TTFT in milliseconds, fits one
+model per arm, and proposes a tau2 candidate when both arms were measured on a
+shared, hole-free H interval. Only tau2 is adapted; tau1 stays fixed.
 """
 
 from __future__ import annotations

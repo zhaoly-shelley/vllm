@@ -8,11 +8,10 @@ the same place the request-level ``skip_reading_external_kv`` override lives
 the scheduler recompute that prefix — the same semantics a connector would use
 to suppress retrieval.
 
-Important: possession of policy semantics. The shared, single source of truth
-for the window decision is this module. The LMCache-Ascend experimental stack
-(PR #365) keeps a copy of the same semantics; both test suites consume the same
-input/expected-output vector table (see tests/v1/core/__shapes__.py) to prevent
-semantic drift. Interface differences (CLI config vs env vars) are allowed;
+The window decision has a single source of truth: this module. Other
+components that mirror the semantics consume the same input/expected-output
+vector table (see tests/v1/core/__shapes__.py) so the boundaries cannot drift.
+Interface differences (CLI configuration vs environment variables) are allowed;
 semantic differences are not.
 
 Configuration enters through ``--kv-transfer-config``'s ``kv_load_policy``

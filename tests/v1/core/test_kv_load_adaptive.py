@@ -709,6 +709,183 @@ class ObservationLifecycleTest(unittest.TestCase):
         policy.discard_request("r1")
         self.assertEqual(len(policy._pending), 0)
 
+    def test_nonzero_local_hit_never_becomes_training_data(self):
+        policy = _policy(exploration_rate=0.0)
+        decision = policy.decide(
+            request_id="r1",
+            matched_tokens=4000,
+            local_hit_tokens=128,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        policy.record_decision(
+            request_id="r1",
+            decision=decision,
+            local_hit_tokens=128,
+            arrival_time_s=100.0,
+            num_preemptions=0,
+        )
+        self.assertEqual(len(policy._pending), 0)
+        policy.observe_first_token(
+            request_id="r1",
+            observed_at_s=100.2,
+            num_preemptions=0,
+            has_failed_kv_load=False,
+        )
+        self.assertEqual(policy.estimator.n_load, 0)
+        self.assertEqual(policy.estimator.n_rec, 0)
+        self.assertEqual(policy.n_policy_load + policy.n_policy_recompute, 0)
+        self.assertEqual(policy.n_explore_load + policy.n_explore_recompute, 0)
+        self.assertEqual(
+            policy.estimator.drop_reasons["nonzero_local_hit"], 1
+        )
+
+    def test_invalid_observation_does_not_count_as_sample(self):
+        policy = _policy(exploration_rate=0.0)
+        decision = policy.decide(
+            request_id="r1",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        policy.record_decision(
+            request_id="r1",
+            decision=decision,
+            local_hit_tokens=0,
+            arrival_time_s=100.0,
+            num_preemptions=0,
+        )
+        # Zero TTFT is rejected by the estimator.
+        policy.observe_first_token(
+            request_id="r1",
+            observed_at_s=100.0,
+            num_preemptions=0,
+            has_failed_kv_load=False,
+        )
+        self.assertEqual(policy.estimator.n_rec, 0)
+        self.assertEqual(policy.n_policy_recompute, 0)
+        self.assertEqual(
+            policy.estimator.drop_reasons["invalid_observation"], 1
+        )
+
+    def test_failure_then_success_then_failure_does_not_trip_breaker(self):
+        policy = _policy(
+            exploration_rate=1.0,
+            exploration_max_consecutive_failures=2,
+            exploration_cooldown_decisions=5,
+        )
+
+        def run(token, failed):
+            decision = policy.decide(
+                request_id=token,
+                matched_tokens=4000,
+                local_hit_tokens=0,
+                num_preemptions=0,
+                skip_reading=False,
+                step_id=1,
+            )
+            policy.record_decision(
+                request_id=token,
+                decision=decision,
+                local_hit_tokens=0,
+                arrival_time_s=100.0,
+                num_preemptions=0,
+            )
+            if failed:
+                policy.fail_observation(
+                    request_id=token, reason="kv_load_failure"
+                )
+            else:
+                final = decision.decision_h_tokens if decision.should_load else 0
+                policy.finalize_decision(
+                    request_id=token, final_external_tokens=final
+                )
+                policy.observe_first_token(
+                    request_id=token,
+                    observed_at_s=100.3,
+                    num_preemptions=0,
+                    has_failed_kv_load=False,
+                )
+
+        run("a", True)
+        run("b", False)  # success resets the consecutive counter
+        run("c", True)
+        self.assertEqual(policy.describe()["exploration_cooldown_remaining"], 0)
+
+        run("d", True)
+        self.assertGreater(
+            policy.describe()["exploration_cooldown_remaining"], 0
+        )
+
+    def test_non_exploration_failure_does_not_trip_breaker(self):
+        policy = _policy(
+            exploration_rate=0.0, exploration_max_consecutive_failures=1
+        )
+        decision = policy.decide(
+            request_id="r1",
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        policy.record_decision(
+            request_id="r1",
+            decision=decision,
+            local_hit_tokens=0,
+            arrival_time_s=100.0,
+            num_preemptions=0,
+        )
+        policy.fail_observation(request_id="r1", reason="kv_load_failure")
+        self.assertEqual(policy.describe()["exploration_cooldown_remaining"], 0)
+
+    def test_default_budget_reaches_the_high_side(self):
+        cfg = SimpleNamespace(
+            mode="adaptive_threshold_window",
+            tau1=1024,
+            tau2=23296,
+            adaptive=KVAdaptivePolicyConfig(exploration_rate=1.0),
+        )
+        policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=131072)
+        self.assertTrue(policy.exploration_high_side_reachable())
+        decision = policy.decide(
+            request_id="high",
+            matched_tokens=24000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        self.assertEqual(decision.default_path, LOAD)
+        self.assertEqual(decision.actual_path, RECOMPUTE)
+        self.assertTrue(decision.explored)
+
+    def test_tight_budget_reports_high_side_unreachable(self):
+        cfg = SimpleNamespace(
+            mode="adaptive_threshold_window",
+            tau1=1024,
+            tau2=23296,
+            adaptive=KVAdaptivePolicyConfig(
+                exploration_rate=1.0,
+                exploration_max_recompute_tokens_per_step=8192,
+            ),
+        )
+        policy = AdaptiveThresholdWindowPolicy(cfg, max_model_len=131072)
+        self.assertFalse(policy.exploration_high_side_reachable())
+        decision = policy.decide(
+            request_id="high",
+            matched_tokens=24000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=0,
+        )
+        self.assertFalse(decision.explored)
+        self.assertEqual(policy.n_explore_skipped_budget, 1)
+
     def test_pending_capacity_is_bounded(self):
         policy = _policy(exploration_rate=0.0, max_pending=2)
         for i in range(4):
@@ -836,8 +1013,7 @@ class OnlineLearningTest(unittest.TestCase):
     def test_cold_start_exploration_updates_tau2(self):
         policy = self._policy()
         static_tau2 = policy.tau2
-        step = 0
-        for h in range(6000, 16001, 500):
+        for step, h in enumerate(range(6000, 16001, 500)):
             for token in (f"a{h}", f"b{h}", f"c{h}", f"d{h}"):
                 decision = decide_adaptive(
                     policy,
@@ -864,7 +1040,6 @@ class OnlineLearningTest(unittest.TestCase):
                     num_preemptions=0,
                     has_failed_kv_load=False,
                 )
-                step += 1
 
         self.assertGreater(
             policy.n_explore_load + policy.n_explore_recompute, 0, "no exploration"
@@ -892,8 +1067,7 @@ class OnlineLearningTest(unittest.TestCase):
     def test_no_exploration_keeps_static_without_cross_arm_coverage(self):
         policy = _policy(exploration_rate=0.0, eval_every=1)
         static_tau2 = policy.tau2
-        step = 0
-        for h in range(2000, 7001, 500):
+        for step, h in enumerate(range(2000, 7001, 500)):
             token = f"p{h}"
             decision = decide_adaptive(
                 policy,
@@ -902,7 +1076,6 @@ class OnlineLearningTest(unittest.TestCase):
                 local_hit_tokens=0,
                 step_id=step,
             )
-            step += 1
             record_adaptive_decision(
                 policy,
                 request=_request(request_id=token),

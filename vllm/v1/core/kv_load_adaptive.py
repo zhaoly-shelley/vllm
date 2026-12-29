@@ -135,6 +135,27 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
                 "kv_load_policy adaptive: exploration is disabled; cold-start "
                 "passive traffic may keep tau2 static indefinitely"
             )
+        elif not self.exploration_high_side_reachable():
+            logger.warning(
+                "kv_load_policy adaptive: exploration_max_recompute_tokens_per_step"
+                "=%d is below tau2=%s, so exploring recompute above tau2 is "
+                "unreachable; only downward tau2 adaptation is possible",
+                self.exploration_max_recompute_tokens_per_step,
+                self.tau2,
+            )
+
+    def exploration_high_side_reachable(self) -> bool:
+        """True when an above-tau2 H can still be explored within budget."""
+        bounds = self._exploration_bounds()
+        if bounds is None or self.tau2 is None:
+            return False
+        lo, hi = bounds
+        # The high side is strictly above tau2, so its cheapest candidate is
+        # tau2 + 1 token, not tau2 itself.
+        high_min = max(lo, self.tau2 + 1)
+        if high_min > hi:
+            return False
+        return high_min <= self.exploration_max_recompute_tokens_per_step
 
     # ------------------------------------------------------------------ decide
     def decide(
@@ -162,15 +183,14 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             num_preemptions=num_preemptions,
             skip_reading=skip_reading,
             step_id=step_id,
-        ):
+        ) and self._sampled(request_id):
             candidate = RECOMPUTE if default_path == LOAD else LOAD
             if self._budget_allows(candidate, matched_tokens):
-                if self._sampled(request_id):
-                    actual_path, explored = candidate, True
-                    self._explore_requests_used += 1
-                    if candidate == RECOMPUTE:
-                        self._explore_recompute_tokens_used += matched_tokens
-            elif self._in_band(matched_tokens):
+                actual_path, explored = candidate, True
+                self._explore_requests_used += 1
+                if candidate == RECOMPUTE:
+                    self._explore_recompute_tokens_used += matched_tokens
+            else:
                 self.n_explore_skipped_budget += 1
 
         return AdaptiveDecision(
@@ -262,6 +282,11 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
         if num_preemptions:
             self.estimator.drop("preempted_before_decision")
             return
+        if self.require_zero_local_hit and local_hit_tokens != 0:
+            # Local prefix hits would mix prefill-only cost into the incremental
+            # external H sample, so such requests are never training data.
+            self.estimator.drop("nonzero_local_hit")
+            return
         if arrival_time_s <= 0.0:
             self.estimator.drop("invalid_arrival_time")
             return
@@ -319,10 +344,16 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
                 self._record_exploration_failure()
             return None
         ttft_ms = (observed_at_s - observation.arrival_time_s) * 1000.0
+        before_load, before_rec = self.estimator.n_load, self.estimator.n_rec
         event = self.estimator.add(
             observation.path, observation.decision_h_tokens, ttft_ms
         )
-        self._count_sample(observation)
+        accepted = (
+            self.estimator.n_load > before_load
+            or self.estimator.n_rec > before_rec
+        )
+        if accepted:
+            self._count_sample(observation)
         self._sync_tau2(event)
         return event
 
@@ -332,11 +363,26 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
                 self.n_explore_load += 1
             else:
                 self.n_explore_recompute += 1
+            # A completed exploration sample breaks the consecutive-failure run.
+            self._exploration_failures = 0
             return
         if observation.path == LOAD:
             self.n_policy_load += 1
         else:
             self.n_policy_recompute += 1
+
+    def fail_observation(self, *, request_id: str, reason: str) -> None:
+        """Atomically finish a pending observation as a failure.
+
+        Only an explored load that failed counts towards the exploration
+        circuit breaker; policy-path failures and plain aborts do not.
+        """
+        observation = self._pending.pop(request_id, None)
+        if observation is None:
+            return
+        self.estimator.drop(reason)
+        if reason == "kv_load_failure" and observation.explored:
+            self._record_exploration_failure()
 
     def _record_exploration_failure(self) -> None:
         self._exploration_failures += 1
@@ -396,6 +442,9 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
                 else None
             ),
             "exploration_enabled": self.exploration_rate > 0.0,
+            "exploration_high_side_reachable": (
+                self.exploration_high_side_reachable()
+            ),
             "exploration_cooldown_remaining": self._cooldown_remaining,
             "exploration_consecutive_failures": self._exploration_failures,
             "exploration_samples": {
@@ -496,6 +545,17 @@ def observe_adaptive_first_token(
         num_preemptions=getattr(request, "num_preemptions", 0),
         has_failed_kv_load=getattr(request, "has_failed_kv_load", False),
     )
+
+
+def fail_adaptive_observation(
+    policy: StaticThresholdWindowPolicy | None,
+    *,
+    request_id: str,
+    reason: str = "kv_load_failure",
+) -> None:
+    """Complete a pending observation as failed (drops it and feeds the breaker)."""
+    if isinstance(policy, AdaptiveThresholdWindowPolicy):
+        policy.fail_observation(request_id=request_id, reason=reason)
 
 
 def discard_adaptive_observation(

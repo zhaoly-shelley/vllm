@@ -52,6 +52,7 @@ from vllm.v1.core.kv_load_adaptive import (
     build_adaptive_policy,
     decide_adaptive,
     discard_adaptive_observation,
+    fail_adaptive_observation,
     finalize_adaptive_decision,
     observe_adaptive_first_token,
     record_adaptive_decision,
@@ -2879,9 +2880,14 @@ class Scheduler(SchedulerInterface):
                     request.num_stale_output_tokens -= num_tokens_scheduled
                     assert request.num_stale_output_tokens >= 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
-                # skip failed or rescheduled requests from KV load failure
-                discard_adaptive_observation(
-                    self.kv_load_observer, request_id=req_id
+                # skip failed or rescheduled requests from KV load failure.
+                # The failure must complete the pending observation instead of
+                # silently dropping it, otherwise an explored load failure never
+                # reaches the exploration circuit breaker.
+                fail_adaptive_observation(
+                    self.kv_load_observer,
+                    request_id=req_id,
+                    reason="kv_load_failure",
                 )
                 continue
             if request is None or request.is_finished():

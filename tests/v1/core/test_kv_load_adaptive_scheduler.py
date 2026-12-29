@@ -16,7 +16,7 @@ from vllm.config.kv_load_adaptive import KVAdaptivePolicyConfig
 from vllm.config.kv_transfer import KVLoadPolicyConfig
 from vllm.v1.core.kv_load_adaptive import AdaptiveThresholdWindowPolicy
 from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 # The scheduler only needs a model config, not weights. Point this at a local
@@ -228,6 +228,51 @@ def test_tau2_update_is_visible_to_next_should_load():
     assert policy.tau2 == 80000
     assert policy.should_load(matched_tokens=70000) is False
     assert policy.should_load(matched_tokens=80000) is True
+
+
+def test_explored_recompute_zeroes_external_tokens():
+    """An explored recompute must reach the connector as 0 external tokens."""
+    scheduler = make_scheduler(adaptive_policy(exploration_rate=1.0))
+    calls = record_external_allocs(scheduler)
+    request = make_request()
+    scheduler.add_request(request)
+    scheduler.schedule()
+    policy = scheduler.kv_load_policy
+    observation = policy._pending[request.request_id]
+    assert observation.explored is True
+    assert observation.path == "load"
+    assert calls and calls[0] == 0
+
+
+def test_kv_load_failure_completes_observation_and_feeds_breaker():
+    """A failed KV load must fail the observation, not just drop it."""
+    scheduler = make_scheduler(
+        adaptive_policy(
+            exploration_rate=1.0,
+            exploration_max_consecutive_failures=1,
+        )
+    )
+    policy = scheduler.kv_load_policy
+    request = make_request()
+    scheduler.add_request(request)
+    scheduler.schedule()
+    assert policy._pending[request.request_id].explored is True
+
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            sampled_token_ids=[[]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+            kv_connector_output=KVConnectorOutput(
+                failed_recving={request.request_id}
+            ),
+        ),
+    )
+    assert request.request_id not in policy._pending
+    assert policy.describe()["exploration_cooldown_remaining"] > 0
 
 
 pytestmark = pytest.mark.cpu_test
