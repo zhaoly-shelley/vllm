@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""bench_decide.py — ns-level host microbenchmark of should_load.
+"""Microbenchmark for StaticThresholdWindowPolicy.should_load.
 
-Run on the vLLM main checkout (no GPU needed):
+Run from the repository root:
     python tests/v1/core/bench_decide.py
 
-Expected: individual-to-tens of ns per call (a pure integer comparison),
-far below any scheduling/network cost — evidence for the PR description.
+Report the measured latency without assuming a fixed expected value.
 """
 
 from __future__ import annotations

@@ -65,9 +65,7 @@ class RLS:
         n = len(self.w)
         for i in range(n):
             for j in range(n):
-                self.p[i][j] = (
-                    self.p[i][j] - px[i] * px[j] / denom
-                ) / self.lam
+                self.p[i][j] = (self.p[i][j] - px[i] * px[j] / denom) / self.lam
         for i in range(n):
             self.w[i] += px[i] * err / denom
         self.n_weighted = self.lam * self.n_weighted + 1.0
@@ -273,7 +271,7 @@ class OnlineTauEstimator:
                 covered.append(
                     {"lo": lo, "hi": hi, "n_load": n_load, "n_recompute": n_rec}
                 )
-        covered.sort(key=lambda seg: (seg["hi"] - seg["lo"]), reverse=True)
+        covered.sort(key=lambda seg: seg["hi"] - seg["lo"], reverse=True)
         return covered
 
     def _covered(self) -> tuple[float, float] | None:
@@ -283,9 +281,7 @@ class OnlineTauEstimator:
             return None
         return segments[0]["lo"], segments[0]["hi"]
 
-    def _both_sides_measured(
-        self, root: float, lo: float, hi: float
-    ) -> bool:
+    def _both_sides_measured(self, root: float, lo: float, hi: float) -> bool:
         """Both arms have measured samples strictly on each side of ``root``,
         within the same covered segment."""
         return all(
@@ -294,9 +290,7 @@ class OnlineTauEstimator:
             for arm in ("load", "recompute")
         )
 
-    def _roots(
-        self, lo: float, hi: float
-    ) -> list[tuple[float, str]] | None:
+    def _roots(self, lo: float, hi: float) -> list[tuple[float, str]] | None:
         step = (hi - lo) / EVAL_GRID_STEPS
         # One extra sample outside each end lets a root that sits exactly on
         # lo or hi still get a direction from a neighbouring sign.
@@ -575,9 +569,7 @@ class OnlineTauEstimator:
             "tau1_effective": self.static_tau1,
             "best_eff": self.best_eff,
             "best_regret": (
-                round(self.best_regret, 6)
-                if math.isfinite(self.best_regret)
-                else None
+                round(self.best_regret, 6) if math.isfinite(self.best_regret) else None
             ),
             "updated": updated,
             "status": status,

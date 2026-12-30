@@ -72,11 +72,7 @@ def validate_adaptive_window_config(cfg: Any) -> None:
     align = adaptive.alignment_tokens
     if align < 1:
         raise ValueError("adaptive.alignment_tokens must be >= 1")
-    min_tau2 = (
-        adaptive.min_tau2
-        if adaptive.min_tau2 is not None
-        else cfg.tau1 + align
-    )
+    min_tau2 = adaptive.min_tau2 if adaptive.min_tau2 is not None else cfg.tau1 + align
     if min_tau2 < cfg.tau1 + align:
         raise ValueError("adaptive.min_tau2 must be >= tau1 + alignment_tokens")
     if adaptive.max_tau2 is not None and adaptive.max_tau2 < min_tau2:

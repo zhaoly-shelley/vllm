@@ -28,9 +28,9 @@ class KVLoadPolicyConfig(BaseModel):
     typo such as ``tao1`` fails at argument-parsing time (fail-closed).
     """
 
-    mode: Literal[
-        "static_threshold_window", "adaptive_threshold_window"
-    ] = "static_threshold_window"
+    mode: Literal["static_threshold_window", "adaptive_threshold_window"] = (
+        "static_threshold_window"
+    )
     tau1: int = 1024
     tau2: int | None = None
     adaptive: KVAdaptivePolicyConfig | None = None

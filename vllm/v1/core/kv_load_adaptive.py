@@ -229,9 +229,6 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             self._cooldown_remaining -= 1
             self.n_explore_cooldown += 1
             return False
-        if self._explore_requests_used >= self.exploration_max_per_step:
-            self.n_explore_skipped_budget += 1
-            return False
         return True
 
     def _in_band(self, matched_tokens: int) -> bool:
@@ -349,8 +346,7 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             observation.path, observation.decision_h_tokens, ttft_ms
         )
         accepted = (
-            self.estimator.n_load > before_load
-            or self.estimator.n_rec > before_rec
+            self.estimator.n_load > before_load or self.estimator.n_rec > before_rec
         )
         if accepted:
             self._count_sample(observation)
@@ -442,9 +438,7 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
                 else None
             ),
             "exploration_enabled": self.exploration_rate > 0.0,
-            "exploration_high_side_reachable": (
-                self.exploration_high_side_reachable()
-            ),
+            "exploration_high_side_reachable": (self.exploration_high_side_reachable()),
             "exploration_cooldown_remaining": self._cooldown_remaining,
             "exploration_consecutive_failures": self._exploration_failures,
             "exploration_samples": {

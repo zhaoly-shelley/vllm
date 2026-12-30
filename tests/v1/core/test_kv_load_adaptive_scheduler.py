@@ -232,15 +232,19 @@ def test_tau2_update_is_visible_to_next_should_load():
 
 def test_explored_recompute_zeroes_external_tokens():
     """An explored recompute must reach the connector as 0 external tokens."""
-    scheduler = make_scheduler(adaptive_policy(exploration_rate=1.0))
+    scheduler = make_scheduler(
+        adaptive_policy(exploration_rate=1.0),
+        matched_tokens=20000,
+    )
     calls = record_external_allocs(scheduler)
     request = make_request()
     scheduler.add_request(request)
     scheduler.schedule()
+
     policy = scheduler.kv_load_policy
     observation = policy._pending[request.request_id]
     assert observation.explored is True
-    assert observation.path == "load"
+    assert observation.path == "recompute"
     assert calls and calls[0] == 0
 
 
@@ -249,17 +253,21 @@ def test_kv_load_failure_completes_observation_and_feeds_breaker():
     scheduler = make_scheduler(
         adaptive_policy(
             exploration_rate=1.0,
+            exploration_h_span=30000,
             exploration_max_consecutive_failures=1,
         )
     )
     policy = scheduler.kv_load_policy
     request = make_request()
     scheduler.add_request(request)
-    scheduler.schedule()
-    assert policy._pending[request.request_id].explored is True
+
+    scheduler_output = scheduler.schedule()
+    observation = policy._pending[request.request_id]
+    assert observation.explored is True
+    assert observation.path == "load"
 
     scheduler.update_from_output(
-        scheduler.schedule(),
+        scheduler_output,
         ModelRunnerOutput(
             req_ids=[request.request_id],
             sampled_token_ids=[[]],
@@ -267,12 +275,99 @@ def test_kv_load_failure_completes_observation_and_feeds_breaker():
             prompt_logprobs_dict={},
             pooler_output=[],
             kv_connector_output=KVConnectorOutput(
-                failed_recving={request.request_id}
+                failed_sync_recving={request.request_id}
             ),
         ),
     )
     assert request.request_id not in policy._pending
     assert policy.describe()["exploration_cooldown_remaining"] > 0
+
+
+def test_per_step_budget_resets_without_deferred_frees():
+    """The per-step budget must not depend on the deferred-free step fence.
+
+    ``sched_step_seq`` only advances when block frees are deferred (async
+    scheduling or pipeline parallelism). With synchronous scheduling the policy
+    must still see a new step, otherwise exploration stops after the first
+    request for the whole lifetime of the engine.
+    """
+    scheduler = make_scheduler(
+        adaptive_policy(
+            exploration_rate=1.0,
+            exploration_h_span=30000,
+            exploration_max_per_step=1,
+        ),
+        matched_tokens=2048,
+    )
+    policy = scheduler.kv_load_policy
+    first = make_request("r0")
+    scheduler.add_request(first)
+    output = scheduler.schedule()
+    # Synchronous scheduling: the deferred-free fence never moves here.
+    assert scheduler.sched_step_seq == 0
+    assert policy._pending[first.request_id].explored is True
+
+    update_first_token(scheduler, output, first)
+    assert policy.n_explore_skipped_budget == 0
+
+    second = make_request("r1")
+    scheduler.add_request(second)
+    scheduler.schedule()
+    assert policy._pending[second.request_id].explored is True
+    assert policy.n_explore_skipped_budget == 0
+
+
+def test_second_sampled_request_in_same_step_is_denied_then_next_step_recovers():
+    """``exploration_max_per_step`` caps one step; it never means two per step.
+
+    Two sampled requests decided inside the *same* scheduling step may not both
+    explore: the first consumes the step's budget and the second is recorded as
+    a budget skip. The budget is restored only when the next scheduling step
+    starts.
+    """
+    scheduler = make_scheduler(
+        adaptive_policy(
+            exploration_rate=1.0,
+            exploration_h_span=30000,
+            exploration_max_per_step=1,
+        ),
+        matched_tokens=2048,
+    )
+    policy = scheduler.kv_load_policy
+    calls = record_external_allocs(scheduler)
+
+    first = make_request("r0")
+    second = make_request("r1")
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    output = scheduler.schedule()
+
+    # Both requests are decided inside this single scheduling step.
+    assert sorted(output.num_scheduled_tokens) == ["r0", "r1"]
+    step_after_first = scheduler.kv_load_step_seq
+    assert sorted(obs.explored for obs in policy._pending.values()) == [False, True]
+    assert policy.n_explore_skipped_budget == 1
+    # Only the explored request received external KV; the denied one recomputed.
+    assert sorted(calls) == [0, 2048]
+
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["r0", "r1"],
+            sampled_token_ids=[[0], [0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    third = make_request("r2")
+    scheduler.add_request(third)
+    scheduler.schedule()
+    # A new step means a fresh budget, so this request may explore again.
+    assert scheduler.kv_load_step_seq == step_after_first + 1
+    assert policy._pending["r2"].explored is True
+    assert policy.n_explore_skipped_budget == 1
 
 
 pytestmark = pytest.mark.cpu_test

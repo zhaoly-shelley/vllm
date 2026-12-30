@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for StaticThresholdWindowPolicy.
 
-The window vectors come from the SHARED semantics table (__shapes__), which is
-also consumed by the LMCache-Ascend host tests — the two implementations must
-not drift. Pure policy + config tests; no model, no GPU.
+Tests use the shared vectors in __shapes__. These tests require neither model
+weights nor a GPU.
 """
 
 from __future__ import annotations
@@ -15,7 +14,7 @@ import unittest
 from vllm.config.kv_transfer import KVLoadPolicyConfig
 from vllm.v1.core.kv_load_policy import StaticThresholdWindowPolicy
 
-# Shared semantic vector table (mirror into LMCache-Ascend host tests too).
+# Shared input/expected-output vectors for the static window semantics.
 from .__shapes__ import INVALID_CONFIGS, WINDOW_VECTORS  # isort: skip
 
 

@@ -1,13 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SHARED semantics vector table — single source of truth for the window rule.
+"""Input and expected-output vectors for static window policy tests.
 
-This table is consumed verbatim by BOTH test suites:
-  - vLLM (this repo):      tests/v1/core/test_kv_load_policy.py
-  - LMCache-Ascend (PR #365): tests/host/test_prefix_policy.py (WindowPolicyTest)
-
-Adding/editing a row here MUST be mirrored into both tests; the two
-implementations are not allowed to drift semantically (interface differences
-CLI vs env are OK, semantic differences are not).
+These vectors cover threshold boundaries, single-threshold behavior, and
+invalid policy configurations.
 """
 
 from __future__ import annotations

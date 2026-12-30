@@ -204,9 +204,7 @@ class EstimatorStateMachineTest(unittest.TestCase):
         for seg in segments:
             self.assertLessEqual(seg["hi"] - seg["lo"], 1224)
         # No segment may span the 2000..6000 hole.
-        self.assertFalse(
-            any(seg["lo"] <= 3000 <= seg["hi"] for seg in segments)
-        )
+        self.assertFalse(any(seg["lo"] <= 3000 <= seg["hi"] for seg in segments))
 
     def test_window_without_internal_load_samples_is_not_updated(self):
         # Passive data where LOAD only happens below tau1 and above tau2: the
@@ -236,11 +234,12 @@ class EstimatorStateMachineTest(unittest.TestCase):
         self.assertIn(event["status"], ("update", "keep:hysteresis"))
 
     def test_small_step_hysteresis_after_three_same_side_evals(self):
-        # v3.1: >=20% deviation updates immediately; same-side >=3 small
-        # deviations move half-way. Patch the fitting inputs so the hysteresis
-        # state machine itself is exercised deterministically.
-        est = self.make_estimator(hysteresis=0.2, max_failures=100,
-                                  min_samples=5, min_h_span=512)
+        # Deviations >= 20% update immediately; three small deviations on the
+        # same side move halfway. Patch fitting inputs to exercise the
+        # hysteresis state machine deterministically.
+        est = self.make_estimator(
+            hysteresis=0.2, max_failures=100, min_samples=5, min_h_span=512
+        )
         est.covered_segments = lambda: [
             {"lo": 1000.0, "hi": 30000.0, "n_load": 64, "n_recompute": 64}
         ]
@@ -249,7 +248,8 @@ class EstimatorStateMachineTest(unittest.TestCase):
         events = []
         for candidate in (19000, 18800, 18000):
             est._roots = lambda lo, hi, c=candidate: [
-                (1000.0, "low_to_high"), (float(c), "high_to_low")
+                (1000.0, "low_to_high"),
+                (float(c), "high_to_low"),
             ]
             events.append(est.evaluate())
         self.assertEqual(events[0]["status"], "keep:hysteresis")
@@ -298,13 +298,9 @@ class ConfigTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             validate_adaptive_window_config(bad_min)
-        bad_max = policy_config(
-            adaptive=adaptive_config(min_tau2=256, max_tau2=255)
-        )
+        bad_max = policy_config(adaptive=adaptive_config(min_tau2=256, max_tau2=255))
         with self.assertRaises(ValueError):
             validate_adaptive_window_config(bad_max)
-
-
 
 
 class GridRootTest(unittest.TestCase):
@@ -415,6 +411,16 @@ def _request(request_id="r1", arrival=100.0, preemptions=0, skip=False, outputs=
     )
 
 
+def _request_id_with_sample(policy, *, sampled: bool, prefix: str) -> str:
+    """Return a request id whose deterministic exploration draw is `sampled`."""
+    index = 0
+    while True:
+        request_id = f"{prefix}-{index}"
+        if policy._sampled(request_id) is sampled:
+            return request_id
+        index += 1
+
+
 class ExplorationDecisionTest(unittest.TestCase):
     def test_static_mode_is_unaffected(self):
         cfg = KVLoadPolicyConfig(tau1=1024, tau2=8000)
@@ -496,6 +502,11 @@ class ExplorationDecisionTest(unittest.TestCase):
             )
 
     def test_per_step_budget_limits_exploration(self):
+        """Same step, both requests sampled: the second is budget-denied.
+
+        ``exploration_max_per_step=1`` caps a single step; it does not permit
+        two explorations, and the budget only returns on the next step.
+        """
         policy = _policy(exploration_max_per_step=1)
         first = policy.decide(
             request_id="a",
@@ -516,6 +527,33 @@ class ExplorationDecisionTest(unittest.TestCase):
         self.assertTrue(first.explored)
         self.assertFalse(second.explored)
         self.assertEqual(policy.n_explore_skipped_budget, 1)
+
+    def test_unsampled_request_is_not_counted_as_budget_skip(self):
+        # The per-step request budget is only known to be exhausted after the
+        # draw; an unsampled request must not be reported as skipped on budget.
+        policy = _policy(exploration_rate=0.5, exploration_max_per_step=1)
+        chosen = _request_id_with_sample(policy, sampled=True, prefix="chosen")
+        skipped = _request_id_with_sample(policy, sampled=False, prefix="skipped")
+        first = policy.decide(
+            request_id=chosen,
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=3,
+        )
+        self.assertTrue(first.explored)
+        self.assertEqual(policy.n_explore_skipped_budget, 0)
+        second = policy.decide(
+            request_id=skipped,
+            matched_tokens=4000,
+            local_hit_tokens=0,
+            num_preemptions=0,
+            skip_reading=False,
+            step_id=3,
+        )
+        self.assertFalse(second.explored)
+        self.assertEqual(policy.n_explore_skipped_budget, 0)
 
     def test_next_step_resets_budget(self):
         policy = _policy(exploration_max_per_step=1)
@@ -737,9 +775,7 @@ class ObservationLifecycleTest(unittest.TestCase):
         self.assertEqual(policy.estimator.n_rec, 0)
         self.assertEqual(policy.n_policy_load + policy.n_policy_recompute, 0)
         self.assertEqual(policy.n_explore_load + policy.n_explore_recompute, 0)
-        self.assertEqual(
-            policy.estimator.drop_reasons["nonzero_local_hit"], 1
-        )
+        self.assertEqual(policy.estimator.drop_reasons["nonzero_local_hit"], 1)
 
     def test_invalid_observation_does_not_count_as_sample(self):
         policy = _policy(exploration_rate=0.0)
@@ -767,9 +803,7 @@ class ObservationLifecycleTest(unittest.TestCase):
         )
         self.assertEqual(policy.estimator.n_rec, 0)
         self.assertEqual(policy.n_policy_recompute, 0)
-        self.assertEqual(
-            policy.estimator.drop_reasons["invalid_observation"], 1
-        )
+        self.assertEqual(policy.estimator.drop_reasons["invalid_observation"], 1)
 
     def test_failure_then_success_then_failure_does_not_trip_breaker(self):
         policy = _policy(
@@ -795,14 +829,10 @@ class ObservationLifecycleTest(unittest.TestCase):
                 num_preemptions=0,
             )
             if failed:
-                policy.fail_observation(
-                    request_id=token, reason="kv_load_failure"
-                )
+                policy.fail_observation(request_id=token, reason="kv_load_failure")
             else:
                 final = decision.decision_h_tokens if decision.should_load else 0
-                policy.finalize_decision(
-                    request_id=token, final_external_tokens=final
-                )
+                policy.finalize_decision(request_id=token, final_external_tokens=final)
                 policy.observe_first_token(
                     request_id=token,
                     observed_at_s=100.3,
@@ -816,14 +846,10 @@ class ObservationLifecycleTest(unittest.TestCase):
         self.assertEqual(policy.describe()["exploration_cooldown_remaining"], 0)
 
         run("d", True)
-        self.assertGreater(
-            policy.describe()["exploration_cooldown_remaining"], 0
-        )
+        self.assertGreater(policy.describe()["exploration_cooldown_remaining"], 0)
 
     def test_non_exploration_failure_does_not_trip_breaker(self):
-        policy = _policy(
-            exploration_rate=0.0, exploration_max_consecutive_failures=1
-        )
+        policy = _policy(exploration_rate=0.0, exploration_max_consecutive_failures=1)
         decision = policy.decide(
             request_id="r1",
             matched_tokens=4000,
@@ -989,10 +1015,7 @@ class OnlineLearningTest(unittest.TestCase):
 
     def _cost(self, path, h):
         if path == RECOMPUTE:
-            return (
-                self.TRUE_RECOMPUTE_CONST_MS
-                + self.TRUE_RECOMPUTE_QUAD * h * h
-            )
+            return self.TRUE_RECOMPUTE_CONST_MS + self.TRUE_RECOMPUTE_QUAD * h * h
         return self.TRUE_LOAD_PER_TOKEN_MS * h
 
     def _policy(self):
@@ -1031,9 +1054,7 @@ class OnlineLearningTest(unittest.TestCase):
                     local_hit_tokens=0,
                 )
                 final = h if decision.should_load else 0
-                policy.finalize_decision(
-                    request_id=token, final_external_tokens=final
-                )
+                policy.finalize_decision(request_id=token, final_external_tokens=final)
                 policy.observe_first_token(
                     request_id=token,
                     observed_at_s=100.0 + self._cost(decision.actual_path, h) / 1000.0,
@@ -1094,4 +1115,3 @@ class OnlineLearningTest(unittest.TestCase):
         self.assertGreater(policy.estimator.n_rec, 0)
         self.assertFalse(policy.estimator.covered_segments())
         self.assertEqual(policy.tau2, static_tau2)
-

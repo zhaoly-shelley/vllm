@@ -542,6 +542,11 @@ class Scheduler(SchedulerInterface):
         # is called once per scheduled step in FIFO order, so these stay in sync.
         self.sched_step_seq = 0
         self.processed_step_seq = 0
+        # Step fence for the KV-load policy's per-step exploration budget. It
+        # advances on every non-empty step, independent of `sched_step_seq`,
+        # which only advances when block frees are deferred (async scheduling or
+        # pipeline parallelism).
+        self.kv_load_step_seq = 0
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
@@ -1360,7 +1365,7 @@ class Scheduler(SchedulerInterface):
                                 request=request,
                                 matched_tokens=ext_tokens,
                                 local_hit_tokens=num_new_local_computed_tokens,
-                                step_id=self.sched_step_seq,
+                                step_id=self.kv_load_step_seq,
                             )
                             record_adaptive_decision(
                                 self.kv_load_observer,
@@ -2156,6 +2161,10 @@ class Scheduler(SchedulerInterface):
         # write KV and have their output processed later in update_from_output).
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
+        # The policy fence has no ordering requirement on KV writes, so it
+        # advances on every non-empty step and closes the step's budget window.
+        if total_num_scheduled_tokens > 0:
+            self.kv_load_step_seq += 1
 
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
@@ -2971,8 +2980,8 @@ class Scheduler(SchedulerInterface):
 
             # Check for stop and update request status.
             if new_token_ids:
-                # v3/v3.1: complete the pending decision observation at the
-                # first sampled token (server-side TTFT = now - arrival_time).
+                # Complete the pending decision observation at the first sampled
+                # token. TTFT is measured from request arrival.
                 if not output_is_stale:
                     observe_adaptive_first_token(
                         self.kv_load_observer,
