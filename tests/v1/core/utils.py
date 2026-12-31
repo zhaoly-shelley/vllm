@@ -82,6 +82,7 @@ def create_scheduler(
     use_kv_connector: None | bool | str | MockKVConfig = None,
     kv_role: str = "kv_both",
     kv_load_policy: KVLoadPolicyConfig | None = None,
+    kv_load_failure_policy: str = "fail",
     num_blocks: int = 10000,
     block_size: int = 16,
     max_model_len: int | None = None,
@@ -185,6 +186,7 @@ def create_scheduler(
             kv_connector="MockKVConnector",
             kv_role=kv_role,
             kv_load_policy=kv_load_policy,
+            kv_load_failure_policy=kv_load_failure_policy,
             kv_connector_extra_config={
                 "matched_tokens": use_kv_connector.matched_tokens,
                 "is_async": use_kv_connector.is_async,

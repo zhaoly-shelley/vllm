@@ -49,7 +49,14 @@ def adaptive_policy(**overrides):
     )
 
 
-def make_scheduler(policy, *, matched_tokens=2048, max_model_len=65536):
+def make_scheduler(
+    policy,
+    *,
+    matched_tokens=2048,
+    max_model_len=65536,
+    is_async=False,
+    kv_load_failure_policy="fail",
+):
     return create_scheduler(
         model=MODEL,
         max_model_len=max_model_len,
@@ -57,8 +64,9 @@ def make_scheduler(policy, *, matched_tokens=2048, max_model_len=65536):
         num_blocks=10000,
         block_size=16,
         enable_prefix_caching=False,
-        use_kv_connector=mock_kv(matched_tokens, False),
+        use_kv_connector=mock_kv(matched_tokens, is_async),
         kv_load_policy=policy,
+        kv_load_failure_policy=kv_load_failure_policy,
         skip_tokenizer_init=True,
     )
 
@@ -198,6 +206,9 @@ def test_abort_discards_pending_observation():
     assert request.request_id in policy._pending
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in policy._pending
+    # A plain abort is not a KV load failure: no drop, no breaker.
+    assert policy.estimator.drop_reasons.get("kv_load_failure", 0) == 0
+    assert policy.describe()["exploration_cooldown_remaining"] == 0
 
 
 def test_tau2_update_is_visible_to_next_should_load():
@@ -368,6 +379,133 @@ def test_second_sampled_request_in_same_step_is_denied_then_next_step_recovers()
     assert scheduler.kv_load_step_seq == step_after_first + 1
     assert policy._pending["r2"].explored is True
     assert policy.n_explore_skipped_budget == 1
+
+
+def _async_failed_recving_output(request_id):
+    return ModelRunnerOutput(
+        req_ids=[],
+        sampled_token_ids=[],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+        kv_connector_output=KVConnectorOutput(failed_recving={request_id}),
+    )
+
+
+def _async_explored_load_failure(failure_policy):
+    """Schedule an explored LOAD that is parked on an async KV load, then fail it."""
+    scheduler = make_scheduler(
+        adaptive_policy(
+            exploration_rate=1.0,
+            exploration_h_span=30000,
+            exploration_max_consecutive_failures=1,
+        ),
+        is_async=True,
+        kv_load_failure_policy=failure_policy,
+    )
+    policy = scheduler.kv_load_policy
+    request = make_request()
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+
+    # The explored LOAD parked the request instead of running it, so the
+    # num_scheduled_tokens loop in update_from_output never sees this id.
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert request.request_id not in scheduler_output.num_scheduled_tokens
+    observation = policy._pending[request.request_id]
+    assert observation.explored is True
+    assert observation.path == "load"
+    scheduler.update_from_output(
+        scheduler_output, _async_failed_recving_output(request.request_id)
+    )
+    return scheduler, policy, request
+
+
+def test_async_explored_load_failure_completes_observation_fail_policy():
+    """failure_policy=fail frees the request; the observation must already be
+    failed, otherwise the free path silently discards it."""
+    scheduler, policy, request = _async_explored_load_failure("fail")
+    assert request.request_id not in policy._pending
+    assert policy.estimator.drop_reasons["kv_load_failure"] == 1
+    assert policy.describe()["exploration_cooldown_remaining"] > 0
+    assert request.is_finished()
+
+
+def test_async_explored_load_failure_completes_observation_recompute_policy():
+    """failure_policy=recompute reschedules the request; the observation must
+    still be failed, not carried over into the recompute attempt."""
+    scheduler, policy, request = _async_explored_load_failure("recompute")
+    assert request.request_id not in policy._pending
+    assert policy.estimator.drop_reasons["kv_load_failure"] == 1
+    assert policy.describe()["exploration_cooldown_remaining"] > 0
+    assert not request.is_finished()
+    assert request.has_failed_kv_load
+    assert request.num_computed_tokens == 0
+
+
+def test_async_policy_load_failure_does_not_trip_breaker():
+    """A policy-path (non-explored) async load failure completes the
+    observation but does not feed the exploration circuit breaker."""
+    scheduler = make_scheduler(
+        adaptive_policy(),
+        matched_tokens=64,
+        is_async=True,
+    )
+    policy = scheduler.kv_load_policy
+    request = make_request()
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+
+    # 64 <= tau1: the policy path itself is LOAD, with no exploration.
+    observation = policy._pending[request.request_id]
+    assert observation.explored is False
+    assert observation.path == "load"
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    scheduler.update_from_output(
+        scheduler_output, _async_failed_recving_output(request.request_id)
+    )
+    assert request.request_id not in policy._pending
+    assert policy.estimator.drop_reasons["kv_load_failure"] == 1
+    assert policy.describe()["exploration_cooldown_remaining"] == 0
+    assert request.is_finished()
+
+
+def test_async_invalid_block_failure_completes_observation():
+    """Async requests resolved inside _handle_invalid_blocks are not returned
+    to the caller; their observations must complete there as well."""
+    scheduler = make_scheduler(
+        adaptive_policy(
+            exploration_rate=1.0,
+            exploration_h_span=30000,
+            exploration_max_consecutive_failures=1,
+        ),
+        is_async=True,
+        kv_load_failure_policy="fail",
+    )
+    policy = scheduler.kv_load_policy
+    request = make_request()
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert policy._pending[request.request_id].explored is True
+
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    scheduler.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(
+            req_ids=[],
+            sampled_token_ids=[],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+            kv_connector_output=KVConnectorOutput(invalid_block_ids={block_ids[0]}),
+        ),
+    )
+    assert request.request_id not in policy._pending
+    assert policy.estimator.drop_reasons["kv_load_failure"] == 1
+    assert policy.describe()["exploration_cooldown_remaining"] > 0
+    assert request.is_finished()
 
 
 pytestmark = pytest.mark.cpu_test

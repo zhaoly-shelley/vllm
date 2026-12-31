@@ -1879,7 +1879,14 @@ def test_declined_hit_frees_sync_load_reservation_for_co_scheduled_request():
 
     # The scheduler declines A's hit; the connector must free the reservation.
     scheduler.update_state_after_alloc(
-        first, cast(KVCacheBlocks, SimpleNamespace(blocks=[])), 0
+        first,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(11), KVCacheBlock(12)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(21)],
+            )
+        ),
+        0,
     )
     assert scheduler._current_batch_sync_loads == {}
     assert scheduler._current_batch_sync_load_bytes == 0

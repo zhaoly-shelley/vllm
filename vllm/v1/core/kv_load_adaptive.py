@@ -337,7 +337,7 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
             return None
         if has_failed_kv_load:
             self.estimator.drop("kv_load_failure")
-            if observation.explored:
+            if observation.explored and observation.path == LOAD:
                 self._record_exploration_failure()
             return None
         ttft_ms = (observed_at_s - observation.arrival_time_s) * 1000.0
@@ -377,7 +377,11 @@ class AdaptiveThresholdWindowPolicy(StaticThresholdWindowPolicy):
         if observation is None:
             return
         self.estimator.drop(reason)
-        if reason == "kv_load_failure" and observation.explored:
+        if (
+            reason == "kv_load_failure"
+            and observation.explored
+            and observation.path == LOAD
+        ):
             self._record_exploration_failure()
 
     def _record_exploration_failure(self) -> None:

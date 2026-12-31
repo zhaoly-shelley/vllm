@@ -2840,6 +2840,16 @@ class Scheduler(SchedulerInterface):
             # Adds the loads that fail verification to failed_recving.
             self.kv_checksum.update_from_output(kv_connector_output)
         if kv_connector_output and kv_connector_output.failed_recving:
+            # Complete the pending observation before the request can be
+            # finished, freed or re-queued. An async load failure is reported
+            # for requests parked in WAITING_FOR_REMOTE_KVS, which never appear
+            # in num_scheduled_tokens, so the main loop below cannot see them.
+            for req_id in kv_connector_output.failed_recving:
+                fail_adaptive_observation(
+                    self.kv_load_observer,
+                    request_id=req_id,
+                    reason="kv_load_failure",
+                )
             failed_kv_load_req_ids.update(
                 self._handle_failed_recving(kv_connector_output.failed_recving)
             )
@@ -4629,6 +4639,16 @@ class Scheduler(SchedulerInterface):
                 async_load_reqs, invalid_block_ids, evict_blocks=False
             )
         )
+        # Async loads are parked in WAITING_FOR_REMOTE_KVS and are not returned
+        # to the caller, so complete their observations here as well. Block IDs
+        # are resolved to request IDs above; the call is idempotent when the
+        # same request is also reported through failed_recving.
+        for req_id in async_failed_req_ids:
+            fail_adaptive_observation(
+                self.kv_load_observer,
+                request_id=req_id,
+                reason="kv_load_failure",
+            )
 
         total_failed_requests = len(async_failed_req_ids)
         total_failed_tokens = num_failed_tokens
